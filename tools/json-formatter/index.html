@@ -559,10 +559,148 @@
      - 迭代遍历，避免深嵌套爆栈
      ============================================================ */
   const originStr = new WeakMap();   // 被提升的对象 -> 原始字符串
+  const originStrRaw = new WeakMap(); // 被提升的对象 -> 真正原始的字符串（含转义），复制还原用
 
   const looksJson = s => {
     const t = s.trim();
     return t.length > 1 && (t[0] === "{" || t[0] === "[");
+  };
+
+  /* ============================================================
+     多级回退解析 smartParse（2026-12-10）
+     日志 / API 里粘过来的 JSON 常常不是「直接能 parse」的形态，按三级依次尝试：
+       ① 直接 JSON.parse
+       ② 解转义再 parse：
+          - 整体是 JSON 字符串（"...", 内部 \" 转义）→ 解出里面的串
+          - 裸转义 JSON（{\"a\":1}，没外层引号）→ 包一层引号解一次
+          - 多转义损坏（\\" 连着两个反斜杠）→ 只降一层反斜杠
+       ③ 正则提取文本里的 JSON 片段再 parse（日志行「… request: {...} eventid:…」）
+
+     ★ 关键纪律：
+       - 第②级的「降一层反斜杠」只在直接 parse 失败后才做，绝不碰合法 JSON；
+       - 只降「引号前」的反斜杠（\\" → \"），不动其它 \uXXXX / \\ 之类，避免误伤；
+       - 每一级都验证 parse 结果，任何一级成功就立即返回，不再往下走；
+       - 返回 { value, how }：how 是命中的级别，用于状态栏告诉用户「自动做了什么」。
+
+     对一段文本可多次往返（日志里是「转义的转义」），用 depth 限深防止异常输入卡死。
+     ============================================================ */
+  const MAX_SMART_DEPTH = 6;
+
+  // 只把 "\\" + "\""（即文本里的两个反斜杠紧跟一个引号）降成 "\" + "\""，
+  // 保留其余转义原样。这正好修「JSON 被多转义一层」而合法 JSON 不含这种序列。
+  function lowerQuoteEscapes(s) {
+    return s.replace(/\\\\"/g, '\\"');
+  }
+
+  // 把字符串值里残留的裸控制字符（换行 / 回车 / Tab）转义回去。
+  // 只在 JSON.parse 明确报「Bad control character」这类错时才用，不碰合法输入。
+  function escapeControlChars(s) {
+    return s.replace(/[\n\r\t]/g, c => c === "\n" ? "\\n" : c === "\r" ? "\\r" : "\\t");
+  }
+
+  function smartParse(text, depth) {
+    depth = depth || 0;
+    if (typeof text !== "string") return null;
+    const t = text.trim();
+    if (!t || depth > MAX_SMART_DEPTH) return null;
+
+    // ① 直接。若解出来本身又是一个「装着 JSON 的字符串」，继续往里解一层 ——
+    //    这正是 JSON.stringify(jsonText) 的常见形态，停在第一层只会得到一根字符串。
+    try {
+      const v = JSON.parse(t);
+      if (typeof v === "string" && depth < MAX_SMART_DEPTH) {
+        const inner = smartParse(v, depth + 1);
+        if (inner && isObj(inner.value)) return { value: inner.value, how: inner.how || "unquote" };
+      }
+      return { value: v, how: "" };
+    } catch (e) {}
+
+    if (depth >= MAX_SMART_DEPTH) return null;
+
+    // ② 解转义。候选按「改动从小到大」排列，先试最保守的。
+    const cands = [];
+    // 2a) 整体是一个 JSON 字符串，解出里面的字符串（典型：JSON.stringify(str)）
+    if (t[0] === '"' && t[t.length - 1] === '"') {
+      try {
+        const s = JSON.parse(t);
+        if (typeof s === "string") cands.push({ s: s, how: "unquote" });
+      } catch (e) {}
+    }
+    // 2b) 裸转义 JSON：补一对引号，让 JSON 解析器帮我们反转义
+    if (t.indexOf('\\"') >= 0) {
+      try { cands.push({ s: JSON.parse('"' + t + '"'), how: "unescape" }); } catch (e) {}
+    }
+    // 2c) 多转义损坏：只降引号前的反斜杠一层
+    const lowered = lowerQuoteEscapes(t);
+    if (lowered !== t) cands.push({ s: lowered, how: "lower-escape" });
+
+    for (let i = 0; i < cands.length; i++) {
+      const c = cands[i];
+      if (c.s === t) continue;
+      // 解出来的内容若已是合法 JSON，直接收；否则再递归走一次完整三级
+      let r = null;
+      try { r = { value: JSON.parse(c.s), how: c.how }; } catch (e) {}
+      if (!r) r = smartParse(c.s, depth + 1);
+      if (r) return { value: r.value, how: r.how || c.how };
+    }
+
+    // ③ 正则提取文本里的 JSON 片段（配平花括号 / 方括号，跳过字符串内的括号）
+    //    ★ 不能只取第一个 { 或 [：日志前缀可能带 [INFO] / [TEST] 这种方括号，
+    //      先撞上的往往是假片段。收集所有起点的候选，逐个交给下一级验证，取第一个成功的。
+    //      候选上限防止异常输入把页面拖死。
+    const MAX_SPANS = 24;
+    const starts = [];
+    for (let i = 0; i < t.length && starts.length < MAX_SPANS; i++) {
+      const c = t[i];
+      if (c === "{" || c === "[") starts.push(i);
+    }
+    for (let si = 0; si < starts.length; si++) {
+      const start = starts[si];
+      const open = t[start], close = open === "{" ? "}" : "]";
+      let depth2 = 0, inStr = false, esc = false, end = -1;
+      for (let i = start; i < t.length; i++) {
+        const ch = t[i];
+        if (inStr) {
+          if (esc) esc = false;
+          else if (ch === "\\") esc = true;
+          else if (ch === '"') inStr = false;
+          continue;
+        }
+        if (ch === '"') { inStr = true; continue; }
+        if (ch === open) depth2++;
+        else if (ch === close) {
+          depth2--;
+          if (depth2 === 0) { end = i + 1; break; }
+        }
+      }
+      if (end <= start + 1) continue;
+      const frag = t.slice(start, end);
+      if (frag === t) continue;
+      let r = null;
+      // ★ 顺序很关键：必须先验证「当前这整个片段」能不能解析，再考虑往里钻。
+      //   否则带裸换行的片段会在递归里先提取出某个内层小对象（如 datetime）并返回，
+      //   外层以为成功了，真正想要的那个大 JSON 反而被丢掉。
+      try { r = { value: JSON.parse(frag), how: "extract" }; } catch (e) {}
+      if (!r) {
+        // 日志被解开一层后，字符串值里可能残留裸换行 / 制表符（JSON 规范不允许），
+        // 先转义回去再 parse 整个片段，仍然失败才递归往里找。
+        const fixed = escapeControlChars(frag);
+        if (fixed !== frag) {
+          try { r = { value: JSON.parse(fixed), how: "extract" }; } catch (e) {}
+          if (!r) r = smartParse(fixed, depth + 1);
+        }
+      }
+      if (!r) r = smartParse(frag, depth + 1);
+      if (r) return { value: r.value, how: r.how || "extract" };
+    }
+    return null;
+  }
+
+  const HOW_LABEL = {
+    unquote: "解开外层字符串",
+    unescape: "解转义",
+    "lower-escape": "修正多重转义",
+    extract: "提取文本中的 JSON"
   };
 
   function promote(value, depth, budget) {
@@ -575,15 +713,14 @@
       if (Array.isArray(v)) {
         for (let i = 0; i < v.length; i++) {
           const x = v[i];
-          if (typeof x === "string" && looksJson(x) && budget.n > 0) {
-            let p;
-            try { p = JSON.parse(x); } catch (e) { p = undefined; }
-            if (isObj(p)) {
-              originStr.set(p, x);
-              v[i] = p;
+          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf("[") >= 0 || x.indexOf('\\"') >= 0)) {
+            const r = smartParse(x);
+            if (r && isObj(r.value)) {
+              originStrRaw.set(r.value, x);
+              v[i] = r.value;
               budget.n--;
               hit++;
-              if (cur.d < 20) st.push({ v: p, d: cur.d + 1 });
+              if (cur.d < 20) st.push({ v: r.value, d: cur.d + 1 });
               continue;
             }
           } else if (isObj(x)) {
@@ -593,17 +730,16 @@
       } else {
         for (const k of Object.keys(v)) {
           const x = v[k];
-          if (typeof x === "string" && looksJson(x) && budget.n > 0) {
-            let p;
-            try { p = JSON.parse(x); } catch (e) { p = undefined; }
-            if (isObj(p)) {
-              originStr.set(p, x);
+          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf("[") >= 0 || x.indexOf('\\"') >= 0)) {
+            const r = smartParse(x);
+            if (r && isObj(r.value)) {
+              originStrRaw.set(r.value, x);
               // __proto__ 用 defineProperty 写，避免触发原型 setter
-              if (k === "__proto__") Object.defineProperty(v, k, { value: p, enumerable: true, writable: true, configurable: true });
-              else v[k] = p;
+              if (k === "__proto__") Object.defineProperty(v, k, { value: r.value, enumerable: true, writable: true, configurable: true });
+              else v[k] = r.value;
               budget.n--;
               hit++;
-              if (cur.d < 20) st.push({ v: p, d: cur.d + 1 });
+              if (cur.d < 20) st.push({ v: r.value, d: cur.d + 1 });
               continue;
             }
           } else if (isObj(x)) {
@@ -1232,6 +1368,7 @@
   // keepOriginal=true 时，把「嵌套解析」提升出来的对象还原成它原本的字符串
   function stringify(value, sortKeys, keepOriginal) {
     return JSON.stringify(value, function (k, v) {
+      if (keepOriginal && originStrRaw.has(v)) return originStrRaw.get(v);
       if (keepOriginal && originStr.has(v)) return originStr.get(v);
       if (sortKeys && v && typeof v === "object" && !Array.isArray(v)) {
         const o = {};
@@ -1286,14 +1423,18 @@
     if (!txt.trim()) return resetView("等待输入…");
 
     const t0 = performance.now();
-    let parsed;
-    try { parsed = JSON.parse(txt); }
-    catch (e) {
+    // 多级回退：直接 → 解转义 → 提取文本里的 JSON（见 smartParse）
+    const res = smartParse(txt);
+    if (!res) {
       data = null; root = null; metricsValid = false; startBuild(false);
-      setStatus("解析失败：" + e.message, true);
+      let msg = "解析失败：无法解析，且解转义 / 提取后仍不是合法 JSON";
+      try { JSON.parse(txt); } catch (e) { msg = "解析失败：" + e.message; }
+      setStatus(msg, true);
       stat.textContent = stat.title = "解析失败";
       return;
     }
+    const parsed = res.value;
+    const autoHow = res.how ? (HOW_LABEL[res.how] || res.how) : "";
     const tParse = performance.now() - t0;
 
     data = parsed;
@@ -1318,11 +1459,14 @@
     $("inInfo").textContent = `${fmtBytes(size)} · ${txt.length.toLocaleString()} 字符`;
     // 节点数已在 outInfo 里显示，这里只留耗时，避免重复
     stat.textContent = `解析 ${fmtMs(tParse)} · 建树 ${fmtMs(tBuild)}`
+      + (autoHow ? ` · 自动${autoHow}` : "")
       + (nestedCount ? ` · 嵌套 ${nestedCount.toLocaleString()} 处 ${fmtMs(nestedMs)}` : "");
     stat.title = stat.textContent;      // 被省略号截断时可悬停看全量
     setStatus(building ? "解析成功，正在渲染…"
-      : nestedCount ? `解析成功 · 已展开 ${nestedCount.toLocaleString()} 处内嵌 JSON`
-      : "解析成功");
+      : (autoHow || nestedCount)
+        ? `解析成功${autoHow ? " · 自动" + autoHow : ""}`
+          + (nestedCount ? ` · 已展开 ${nestedCount.toLocaleString()} 处内嵌 JSON` : "")
+        : "解析成功");
   }
 
   /* ============ 按钮 ============ */
@@ -1330,22 +1474,23 @@
     const txt = input.value;
     if (!txt.trim()) return toast("输入为空");
     const t0 = performance.now();
-    let parsed, out;
-    try { parsed = JSON.parse(txt); }
-    catch (e) { setStatus("解析失败：" + e.message, true); return toast("解析失败"); }
-    try { out = stringify(parsed, $("sortKeys").checked); }
+    const res = smartParse(txt);
+    if (!res) { setStatus("解析失败：解转义 / 提取后仍不是合法 JSON", true); return toast("解析失败"); }
+    let out;
+    try { out = stringify(res.value, $("sortKeys").checked); }
     catch (e) { setStatus("序列化失败：" + e.message, true); return toast("序列化失败"); }
     input.value = out;
     parseAndRender();
-    setStatus(`格式化完成 · ${fmtMs(performance.now() - t0)} · 输出 ${fmtBytes(bytes(out))}`);
+    const how = res.how ? " · 自动" + (HOW_LABEL[res.how] || res.how) : "";
+    setStatus(`格式化完成${how} · ${fmtMs(performance.now() - t0)} · 输出 ${fmtBytes(bytes(out))}`);
   };
 
   $("btnCompact").onclick = () => {
     const txt = input.value;
     if (!txt.trim()) return toast("输入为空");
-    let out;
-    try { out = JSON.stringify(JSON.parse(txt)); }
-    catch (e) { setStatus("解析失败：" + e.message, true); return toast("解析失败"); }
+    const res = smartParse(txt);
+    if (!res) { setStatus("解析失败：解转义 / 提取后仍不是合法 JSON", true); return toast("解析失败"); }
+    const out = JSON.stringify(res.value);
     input.value = out;
     parseAndRender();                 // 同步刷新结果面板，避免与输入框不一致
     setStatus(`已压缩显示 · 输出 ${fmtBytes(bytes(out))}`);
