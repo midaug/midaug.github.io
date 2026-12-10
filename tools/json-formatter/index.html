@@ -34,6 +34,8 @@
     --bool: #7a3fd4;
     --null: #94a0b0;
     --promoted: #9a3fbf;
+    --promoted-bg: rgba(154,63,191,.07);
+    --promoted-bd: rgba(154,63,191,.28);
     --err: #d1242f;
     --ancestor: #e5484d;   /* 悬停时祖先链的层级提示色 */
 
@@ -262,6 +264,31 @@
 
   /* 由 JSON 字符串提升上来的节点 */
   .v.promoted { color: var(--promoted); }
+
+  /* ===== 来源标记：徽章 + 前后文图标（2026-12-10）=====
+     两者都是 inline-block（不是 flex item），复制序列化不会把它们拆成独立行；
+     且显式 user-select:none，框选复制不会带走文字。 */
+  .badge {
+    display: inline-block; margin-left: 7px; padding: 1px 7px;
+    font: 10.5px/1.5 var(--font); font-style: normal; color: var(--promoted);
+    background: var(--promoted-bg); border: 1px solid var(--promoted-bd);
+    border-radius: 999px; white-space: nowrap; vertical-align: 1px;
+    user-select: none; -webkit-user-select: none;
+  }
+  .badge.none { display: none; }
+
+  .edge {
+    display: inline-block; width: 13px; height: 13px; margin-right: 3px;
+    font-size: 9px; line-height: 12px; text-align: center;
+    color: var(--accent); background: var(--accent-soft);
+    border: 1px solid var(--border-2); border-radius: 4px;
+    cursor: help; user-select: none; -webkit-user-select: none;
+    vertical-align: 0;
+  }
+  .edge.post { margin-right: 0; margin-left: 5px; }
+  .edge.none { display: none; }
+  .edge::before { content: "‹"; }
+  .edge.post::before { content: "›"; }
 
   /* ===== 层级提示 =====
      鼠标悬停任意一行时，把它所在的整条祖先链染色：
@@ -558,8 +585,14 @@
      - 用 WeakMap 记住每个被提升的对象原本的字符串，复制时可还原
      - 迭代遍历，避免深嵌套爆栈
      ============================================================ */
-  const originStr = new WeakMap();   // 被提升的对象 -> 原始字符串
+  const originStr = new WeakMap();   // 被提升的对象 -> 原始字符串（兼容旧路径）
   const originStrRaw = new WeakMap(); // 被提升的对象 -> 真正原始的字符串（含转义），复制还原用
+  /* 来源标记（2026-12-10）：
+     - kind "string"：原本是字符串，解析成了 JSON → 头行显示「字符串 JSON」徽章
+     - kind "extract"：从文本里提取出来的 JSON → 头/尾行显示图标，悬停看前后被丢掉的文本
+     pre / post 是 JSON 片段之外、被提取时丢掉的上下文；为空则不显示对应图标。
+     用 WeakMap 按对象身份查，不和值内容混淆。 */
+  const srcInfo = new WeakMap();
 
   const looksJson = s => {
     const t = s.trim();
@@ -586,6 +619,19 @@
      ============================================================ */
   const MAX_SMART_DEPTH = 6;
 
+  /* 统一构造解析结果：把「本层丢掉的前后文」累加到子结果上。
+     递归时内层可能已经剥掉过一层壳（比如日志里的转义串），
+     外层再剥一次时要把两段前文/后文按「外在前、内在后」接起来，
+     这样悬浮提示显示的是完整的原始上下文。 */
+  function parsed(value, how, pre, post, inner) {
+    if (inner) {
+      pre = (pre || "") + (inner.pre || "");
+      post = (inner.post || "") + (post || "");
+      how = inner.how || how;
+    }
+    return { value: value, how: how || "", pre: pre || "", post: post || "" };
+  }
+
   // 只把 "\\" + "\""（即文本里的两个反斜杠紧跟一个引号）降成 "\" + "\""，
   // 保留其余转义原样。这正好修「JSON 被多转义一层」而合法 JSON 不含这种序列。
   function lowerQuoteEscapes(s) {
@@ -610,9 +656,9 @@
       const v = JSON.parse(t);
       if (typeof v === "string" && depth < MAX_SMART_DEPTH) {
         const inner = smartParse(v, depth + 1);
-        if (inner && isObj(inner.value)) return { value: inner.value, how: inner.how || "unquote" };
+        if (inner && isObj(inner.value)) return parsed(inner.value, "unquote", "", "", inner);
       }
-      return { value: v, how: "" };
+      return parsed(v, "");
     } catch (e) {}
 
     if (depth >= MAX_SMART_DEPTH) return null;
@@ -639,59 +685,69 @@
       if (c.s === t) continue;
       // 解出来的内容若已是合法 JSON，直接收；否则再递归走一次完整三级
       let r = null;
-      try { r = { value: JSON.parse(c.s), how: c.how }; } catch (e) {}
+      try { r = parsed(JSON.parse(c.s), c.how); } catch (e) {}
       if (!r) r = smartParse(c.s, depth + 1);
-      if (r) return { value: r.value, how: r.how || c.how };
+      if (r) return parsed(r.value, c.how, "", "", r);
     }
 
     // ③ 正则提取文本里的 JSON 片段（配平花括号 / 方括号，跳过字符串内的括号）
     //    ★ 不能只取第一个 { 或 [：日志前缀可能带 [INFO] / [TEST] 这种方括号，
     //      先撞上的往往是假片段。收集所有起点的候选，逐个交给下一级验证，取第一个成功的。
     //      候选上限防止异常输入把页面拖死。
-    const MAX_SPANS = 24;
-    const starts = [];
-    for (let i = 0; i < t.length && starts.length < MAX_SPANS; i++) {
-      const c = t[i];
-      if (c === "{" || c === "[") starts.push(i);
-    }
-    for (let si = 0; si < starts.length; si++) {
-      const start = starts[si];
-      const open = t[start], close = open === "{" ? "}" : "]";
-      let depth2 = 0, inStr = false, esc = false, end = -1;
-      for (let i = start; i < t.length; i++) {
-        const ch = t[i];
-        if (inStr) {
-          if (esc) esc = false;
-          else if (ch === "\\") esc = true;
-          else if (ch === '"') inStr = false;
-          continue;
-        }
-        if (ch === '"') { inStr = true; continue; }
-        if (ch === open) depth2++;
-        else if (ch === close) {
-          depth2--;
-          if (depth2 === 0) { end = i + 1; break; }
+    /* ★ 性能：一次线性扫描收集所有「配平的顶层片段」，不是每个起点都从头扫到尾。
+       原写法对 24 个起点各扫一遍全文（24×O(n)），200KB 日志上就是 480 万次循环。
+       现在用栈：进 {/[ 压栈，出 }/] 弹栈，栈空即一个完整片段，整体 O(n)。
+       嵌套的 { 不再单独作为候选 —— 外层片段失败时递归会自己往里找。 */
+    const spans = [];
+    const stack = [];
+    let inStr = false, esc = false;
+    for (let i = 0; i < t.length && spans.length < 24; i++) {
+      const ch = t[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') { inStr = true; continue; }
+      if (ch === "{" || ch === "[") stack.push({ c: ch, i: i });
+      else if (ch === "}" || ch === "]") {
+        const top = stack[stack.length - 1];
+        if (!top) continue;
+        if ((top.c === "{" && ch === "}") || (top.c === "[" && ch === "]")) {
+          stack.pop();
+          if (stack.length === 0) spans.push({ start: top.i, end: i + 1 });
         }
       }
+    }
+    for (let si = 0; si < spans.length; si++) {
+      const start = spans[si].start, end = spans[si].end;
       if (end <= start + 1) continue;
       const frag = t.slice(start, end);
       if (frag === t) continue;
+      const pre = t.slice(0, start), post = t.slice(end);
       let r = null;
       // ★ 顺序很关键：必须先验证「当前这整个片段」能不能解析，再考虑往里钻。
       //   否则带裸换行的片段会在递归里先提取出某个内层小对象（如 datetime）并返回，
       //   外层以为成功了，真正想要的那个大 JSON 反而被丢掉。
-      try { r = { value: JSON.parse(frag), how: "extract" }; } catch (e) {}
+      try { r = parsed(JSON.parse(frag), "extract", pre, post); } catch (e) {}
       if (!r) {
         // 日志被解开一层后，字符串值里可能残留裸换行 / 制表符（JSON 规范不允许），
         // 先转义回去再 parse 整个片段，仍然失败才递归往里找。
         const fixed = escapeControlChars(frag);
         if (fixed !== frag) {
-          try { r = { value: JSON.parse(fixed), how: "extract" }; } catch (e) {}
-          if (!r) r = smartParse(fixed, depth + 1);
+          try { r = parsed(JSON.parse(fixed), "extract", pre, post); } catch (e) {}
+          if (!r) {
+            r = smartParse(fixed, depth + 1);
+            if (r) return parsed(r.value, "extract", pre, post, r);
+          }
         }
       }
-      if (!r) r = smartParse(frag, depth + 1);
-      if (r) return { value: r.value, how: r.how || "extract" };
+      if (!r) {
+        r = smartParse(frag, depth + 1);
+        if (r) return parsed(r.value, "extract", pre, post, r);
+      }
+      if (r) return r;
     }
     return null;
   }
@@ -703,6 +759,19 @@
     extract: "提取文本中的 JSON"
   };
 
+  /* 记录一个「从字符串解析出来的对象」的全部来源信息。
+     ★ 必须同时写 originStr：渲染层（paint / 折叠提示 / 复制）读的是它，
+       之前只写 originStrRaw 导致徽章和提示全部失效 —— 这是 2026-12-10 发现的真 bug。 */
+  function markPromoted(obj, rawStr, r) {
+    originStr.set(obj, rawStr);
+    originStrRaw.set(obj, rawStr);
+    if (r && r.how === "extract") {
+      srcInfo.set(obj, { kind: "extract", pre: r.pre, post: r.post });
+    } else {
+      srcInfo.set(obj, { kind: "string" });
+    }
+  }
+
   function promote(value, depth, budget) {
     if (!isObj(value)) return 0;
     let hit = 0;
@@ -713,10 +782,10 @@
       if (Array.isArray(v)) {
         for (let i = 0; i < v.length; i++) {
           const x = v[i];
-          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf("[") >= 0 || x.indexOf('\\"') >= 0)) {
+          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf('\\"') >= 0)) {
             const r = smartParse(x);
             if (r && isObj(r.value)) {
-              originStrRaw.set(r.value, x);
+              markPromoted(r.value, x, r);
               v[i] = r.value;
               budget.n--;
               hit++;
@@ -730,10 +799,10 @@
       } else {
         for (const k of Object.keys(v)) {
           const x = v[k];
-          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf("[") >= 0 || x.indexOf('\\"') >= 0)) {
+          if (typeof x === "string" && budget.n > 0 && (looksJson(x) || x.indexOf("{") >= 0 || x.indexOf('\\"') >= 0)) {
             const r = smartParse(x);
             if (r && isObj(r.value)) {
-              originStrRaw.set(r.value, x);
+              markPromoted(r.value, x, r);
               // __proto__ 用 defineProperty 写，避免触发原型 setter
               if (k === "__proto__") Object.defineProperty(v, k, { value: r.value, enumerable: true, writable: true, configurable: true });
               else v[k] = r.value;
@@ -972,8 +1041,9 @@
                 + '<span class="body">'
                 + '<span class="pre"><span class="ind"></span><span class="tw"></span>'
                 + '<span class="k"></span><span class="p"></span></span>'
-                + '<span class="val"><span class="v"></span><span class="cm"></span>'
-                + '<span class="hint"></span></span>'
+                + '<span class="val"><span class="edge pre"></span>'
+                + '<span class="v"></span><span class="badge"></span><span class="cm"></span>'
+                + '<span class="hint"></span><span class="edge post"></span></span>'
                 + '</span>'
                 + '<span class="acts">'
                 + '<button data-a="copy">复制</button><button data-a="path">路径</button>'
@@ -983,7 +1053,8 @@
     d._pre = pre;
     d._ind = pre.children[0]; d._tw = pre.children[1];
     d._k = pre.children[2];   d._p = pre.children[3];
-    d._v = val.children[0];   d._cm = val.children[1]; d._hint = val.children[2];
+    d._edgePre = val.children[0]; d._v = val.children[1]; d._badge = val.children[2];
+    d._cm = val.children[3];      d._hint = val.children[4]; d._edgePost = val.children[5];
     d._tw.onclick = e => { e.stopPropagation(); if (d._n) toggle(d._n); };
     d._acts.onclick = e => {
       const b = e.target.closest("button");
@@ -1187,10 +1258,27 @@
     const org = isC ? originStr.get(n.raw) : undefined;
     let hint = "";
     if (r === 0 && isC && !isEmpty(n)) hint = "// " + childCount(n.raw).toLocaleString() + " items";
-    // 「原为 JSON 字符串」只标在容器头/值行，尾括号行不重复标注
-    if (org !== undefined && r !== 2) hint = (hint ? hint + "  " : "") + "// 原为 JSON 字符串";
     el._hint.textContent = hint;
     el._hint.className = hint ? "hint" : "hint none";
+
+    /* ===== 来源标记 =====
+       徽章跟在开括号后面：字符串解析出来的标「字符串 JSON」，从文本提取的标「提取 JSON」。
+       前后被丢掉的文本用箭头图标标在 {/[ 前、}/] 后，悬停看全文；某一侧为空就不显示该图标。
+       ★ 这些元素全部 user-select:none，不进框选复制，保证复制出来仍是干净 JSON。 */
+    const info = isC ? srcInfo.get(n.raw) : undefined;
+    let badgeText = "";
+    if (org !== undefined && r !== 2) {
+      badgeText = (info && info.kind === "extract") ? "提取 JSON" : "字符串 JSON";
+    }
+    el._badge.textContent = badgeText;
+    el._badge.className = badgeText ? "badge" : "badge none";
+
+    const showPre = !!(info && info.pre && r === 1);       // 只在容器头行的 {/[ 前
+    const showPost = !!(info && info.post && isTail);      // 只在容器尾行的 }/] 后
+    el._edgePre.className = "edge pre" + (showPre ? "" : " none");
+    el._edgePre.title = showPre ? "JSON 之前的文本：" + info.pre : "";
+    el._edgePost.className = "edge post" + (showPost ? "" : " none");
+    el._edgePost.title = showPost ? "JSON 之后的文本：" + info.post : "";
 
     el._acts.classList.toggle("off", isTail);       // 右括号行不提供操作
     el._acts.children[3].disabled = n === root;     // 根节点不可删除
@@ -1437,6 +1525,13 @@
     const autoHow = res.how ? (HOW_LABEL[res.how] || res.how) : "";
     const tParse = performance.now() - t0;
 
+    // 顶层若是从文本里提取出来的，记下前后文供渲染显示图标 + 徽章。
+    // ★ originStr 也要写：渲染层的徽章判断认的是它，只写 srcInfo 不会出现徽章。
+    if (res.how === "extract") {
+      srcInfo.set(parsed, { kind: "extract", pre: res.pre, post: res.post });
+      if (isObj(parsed)) originStr.set(parsed, txt.trim());
+      if (isObj(parsed)) originStrRaw.set(parsed, txt.trim());
+    }
     data = parsed;
     metricsValid = false;
     // 嵌套解析：把内嵌 JSON 字符串提升为真实结构
