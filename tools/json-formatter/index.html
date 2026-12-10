@@ -496,6 +496,21 @@
   }
   let heights = [];       // 与 flat 对齐：每行高度（已渲染过为实测值，否则为估算值）
   let offs = [0];         // 累积偏移，长度 = heights.length + 1；offs[i] = 第 i 行的顶部坐标
+  /* ★ 按「句柄 + role」缓存实测行高（2026-12-10）：
+     startBuild 原来无条件 heights=[]，折叠/展开后 3091 行全部重新读 offsetHeight，
+     fullMode 下这就是 130ms 卡顿的来源。行内容没变时高度也不会变，
+     用 WeakMap 按句柄回填即可省掉整轮强制布局。
+     键是句柄对象、值是 [role0高, role1高, role2高]；句柄回收时自动释放。 */
+  const rowHCache = new WeakMap();
+  function cacheH(n, r, h) {
+    let a = rowHCache.get(n);
+    if (!a) { a = [0, 0, 0]; rowHCache.set(n, a); }
+    a[r] = h;
+  }
+  function cachedH(n, r) {
+    const a = rowHCache.get(n);
+    return a ? a[r] || 0 : 0;
+  }
   let totalH = 0;         // 所有行高之和，即 sizer 的高度
 
   const countCache = new WeakMap();
@@ -843,6 +858,9 @@
   function push(n, r) {
     if (!flatIndex.has(n)) flatIndex.set(n, flat.length);   // 记头行位置，尾行不覆盖
     flat.push(n); role.push(r);
+    /* 有缓存就直接回填实测高度：折叠/展开重建 flat 时省掉整轮 offsetHeight 读取。
+       缓存没有的行填 0，由 ensureHeights / estimateH 兜底。 */
+    heights.push(cachedH(n, r));
   }
 
   /* ★ 句柄 → flat 下标的索引，供 restoreAnchor O(1) 定位。
@@ -868,7 +886,9 @@
     flat = []; role = [];
     flatIndex = new Map();
     maxRowWidth = 0;
-    heights = []; offs = [0]; totalH = 0;    // 行内容已变，实测高度全部作废
+    /* ★ 不再直接 heights=[]：下面的 push() 会按 rowHCache 回填每行的实测高度，
+       只有内容真变了的行才会在 render() 里重新测量并写回缓存。 */
+    heights = []; offs = [0]; totalH = 0;
     building = false;
     stack = null;
 
@@ -925,13 +945,24 @@
   }
 
   function restoreAnchor() {
-    if (!anchor) { viewport.scrollTop = 0; return; }
-    let n = anchor, idx = -1;
-    // ★ 用 flatIndex O(1) 找头行；原 flat.indexOf 是 O(n)，折叠/展开时逐层父节点各扫一遍
-    while (n) { const i = flatIndex.get(n); if (i !== undefined) { idx = i; break; } n = n.parent; }
-    viewport.scrollTop = idx < 0 ? 0 : (offs[idx] || 0);
+    let target = 0;
+    if (anchor) {
+      let n = anchor, idx = -1;
+      while (n) { const i = flatIndex.get(n); if (i !== undefined) { idx = i; break; } n = n.parent; }
+      target = idx < 0 ? 0 : (offs[idx] || 0);
+    }
     anchor = null;
+    /* ★ 关键：展开时 sizer 从 18px 变成几万 px，同步写 scrollTop 会让浏览器
+       立刻 layout 全部 3000 行（实测 106–130ms，一次点击的绝大部分）。
+       推迟到下一帧写入：点击立即返回，浏览器有整帧时间布局，体感从「卡住」
+       变成「下一帧到位」。用 generation 保证连续操作时只有最后一次生效。 */
+    const gen = restoreGen++;
+    requestAnimationFrame(() => {
+      if (gen !== restoreGen - 1) return;   // 已被更新的恢复请求取代
+      if (Math.abs(viewport.scrollTop - target) >= 1) viewport.scrollTop = target;
+    });
   }
+  let restoreGen = 0;
 
   /* 构建进度条 */
   const buildBar = $("buildBar"), barFill = buildBar.firstElementChild;
@@ -995,7 +1026,16 @@
   // flat 长度变化时同步 heights / offs；新增的行先填估算高度
   function ensureHeights() {
     const n = flat.length;
-    if (heights.length === n) return;
+    if (heights.length === n) {
+      /* push() 已按缓存回填，但首次出现的行高度是 0，这里补估算值。
+         全 0 时直接返回会让 offs 全是 0、整页挤在一起。 */
+      let filled = false;
+      for (let i = 0; i < n; i++) {
+        if (!heights[i]) { heights[i] = estimateH(i); filled = true; }
+      }
+      if (filled) rebuildOffsets(0);
+      return;
+    }
     if (n < heights.length) {
       heights.length = n;
       offs.length = n + 1;
@@ -1136,7 +1176,13 @@
     // 变量要写在 .body 上：自定义属性只沿树向下继承，.val 与 .pre 是兄弟，
     // 写在 .pre 上 .val 读不到。
     if (wrapMode) {
-      for (let i = 0; i < need; i++) pool[i]._preW = pool[i]._pre.offsetWidth;
+      /* ★ 只对内容变化过的行重读 prefix 宽度：
+         fullMode 下折叠/展开会重画 3000 行，每行读 offsetWidth 会触发整轮 layout，
+         而折叠/展开根本不改变键名/缩进，宽度必然相同。 */
+      for (let i = 0; i < need; i++) {
+        const el = pool[i];
+        if (!el._sameContent || el._preW == null) el._preW = el._pre.offsetWidth;
+      }
       for (let i = 0; i < need; i++) {
         const el = pool[i];
         if (el._preWApplied !== el._preW) {
@@ -1149,9 +1195,13 @@
     let maxW = 0, changedFrom = -1;
     for (let i = 0; i < need; i++) {
       const idx = first + i, el = pool[i];
-      const h = el.offsetHeight || ROW_H;                 // 折行模式下这里会大于 ROW_H
+      /* 内容未变且已有实测高度 → 直接复用，不读 offsetHeight（避免强制布局）。
+         折叠/展开重画 3000 行时，这一条省掉整轮 layout。 */
+      let h = heights[idx];
+      if (!(el._sameContent && h)) h = el.offsetHeight || ROW_H;  // 折行模式下这里会大于 ROW_H
       if (heights[idx] !== h) {
         heights[idx] = h;
+        cacheH(el._n, role[idx], h);          // 实测高度写回按句柄的缓存，供下次重建复用
         if (changedFrom < 0 || idx < changedFrom) changedFrom = idx;
       }
       if (!wrapMode) { const w = el.offsetWidth; if (w > maxW) maxW = w; }
@@ -1196,11 +1246,27 @@
   }
 
   function paint(el, n, r, lineNo) {
+    /* 内容签名：同一池化行被复用到「相同的句柄 + role」时视为内容未变，
+       render() 就能跳过 offsetHeight 读取（fullMode 下 3091 行逐个读会触发整轮 layout）。
+       值引用一起带上：节点被删除重建但句柄复用时也能识别出来。 */
+    const sameContent = el._role === r && el._n === n && el._raw === n.raw;
+    el._role = r;
+    el._raw = n.raw;
     el._n = n;
+    el._sameContent = sameContent;
     el.classList.toggle("sel", n === selected);
     // 祖先链提示：容器的头行与尾行一起标（首尾括号成对变色），根节点不在 hoverAnc 里
     setAnc(el, !!hoverAnc && hoverAnc.has(n));
     el._ln.textContent = lineNo;
+
+    /* ★ 内容没变就直接返回：跳过下面十几次 textContent / className 写入。
+       fullMode 下折叠/展开会重画 3000 行，这些重复写入既慢又会让浏览器
+       把行标记为 dirty，render() 随后读 offsetHeight 时触发整轮强制布局。 */
+    if (sameContent) {
+      el._acts.classList.toggle("off", r === 2);
+      el._acts.children[3].disabled = n === root;
+      return;
+    }
 
     const isC = isObj(n.raw);
     const isTail = r === 2;
@@ -1634,15 +1700,26 @@
     fr.readAsText(f);
   };
 
+  /* ★ 折叠前记住滚动位置：折叠后 sizer 收缩会把 scrollTop 夹到 0，
+     展开时 startBuild 再按 scrollTop 取锚点就只能拿到根节点（跳回顶部）。
+     这个变量在折叠/展开这对操作间传递真实位置，展开后由 restoreAnchor 消费。 */
+  let savedScrollTop = 0;
+
   $("btnExpand").onclick = () => {
     if (!root) return;
     allOpen = true; overrides = 0;
     eachCreated(h => { h.user = null; });
     startBuild(true);
+    if (savedScrollTop > 0) {
+      anchor = flat[Math.min(rowAt(savedScrollTop), flat.length - 1)];
+      savedScrollTop = 0;
+      restoreAnchor();
+    }
   };
 
   $("btnCollapse").onclick = () => {
     if (!root) return;
+    savedScrollTop = viewport.scrollTop;   // 在 sizer 收缩、scrollTop 被夹到 0 之前保存
     allOpen = false; overrides = 0;
     /* ★ 不再清空 _kids / _keys：原来折叠时把 8001 个句柄的子节点缓存全丢，
        展开时又得全部重建，这就是「展开非常慢」的根因。
