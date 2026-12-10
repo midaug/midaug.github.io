@@ -38,6 +38,7 @@
     --promoted-bd: rgba(154,63,191,.28);
     --err: #d1242f;
     --ancestor: #e5484d;   /* 悬停时祖先链的层级提示色 */
+    --ancestor-bg: rgba(229,72,77,.15);  /* 合成层高亮条：半透明淡红底 */
 
     /* 行高：一屏能放多少行的唯一旋钮。JS 的 ROW_H 会在启动时从它读一次，
        所以改这一个值就够，不需要同步改脚本。
@@ -265,41 +266,39 @@
   /* 由 JSON 字符串提升上来的节点 */
   .v.promoted { color: var(--promoted); }
 
-  /* ===== 来源标记：徽章 + 前后文图标（2026-12-10）=====
-     两者都是 inline-block（不是 flex item），复制序列化不会把它们拆成独立行；
-     且显式 user-select:none，框选复制不会带走文字。 */
+  /* ===== 来源标记：徽章（2026-12-10）=====
+     inline-block（不是 flex item），复制序列化不会把它拆成独立行；
+     且显式 user-select:none，框选复制不会带走文字。
+     前后被丢掉的文本不再用 ‹/› 图标，统一收进徽章的自定义悬浮窗。 */
   .badge {
     display: inline-block; margin-left: 7px; padding: 1px 7px;
     font: 10.5px/1.5 var(--font); font-style: normal; color: var(--promoted);
     background: var(--promoted-bg); border: 1px solid var(--promoted-bd);
     border-radius: 999px; white-space: nowrap; vertical-align: 1px;
-    user-select: none; -webkit-user-select: none;
+    cursor: help; user-select: none; -webkit-user-select: none;
   }
   .badge.none { display: none; }
 
-  .edge {
-    display: inline-block; width: 13px; height: 13px; margin-right: 3px;
-    font-size: 9px; line-height: 12px; text-align: center;
-    color: var(--accent); background: var(--accent-soft);
-    border: 1px solid var(--border-2); border-radius: 4px;
-    cursor: help; user-select: none; -webkit-user-select: none;
-    vertical-align: 0;
+  /* ===== 层级提示（合成层实现）=====
+     鼠标悬停任意一行，把它所在的整条祖先链用淡红底标出。
+     旧实现是给每行的 .k/.tw/.v 写行内 color —— 会发生样式重算 + 重绘，
+     鼠标快速划过时肉眼可见滞后。现在改成一层独立的高亮条：每条是
+     position:absolute 的薄片，只用 transform 定位 / scaleY 定高 / opacity 显隐，
+     全是合成器属性，不触发 layout、不触发 paint、不碰任何文字样式。
+     will-change 让每条常驻合成层，首次显示也不会有光栅化延迟。 */
+  #ancLayer {
+    position: absolute; top: 0; left: 0; right: 0; bottom: 0;
+    pointer-events: none;
+    z-index: 0;                 /* 垫在文字下面，只透出底色 */
+    overflow: hidden;
   }
-  .edge.post { margin-right: 0; margin-left: 5px; }
-  .edge.none { display: none; }
-  .edge::before { content: "‹"; }
-  .edge.post::before { content: "›"; }
-
-  /* ===== 层级提示 =====
-     鼠标悬停任意一行时，把它所在的整条祖先链染色：
-     祖先容器的「键名 + 折叠箭头 + 开括号 / 闭括号」一起变红，
-     首尾括号成对变色，一眼看清当前字段挂在哪条路径下。
-     根节点的括号不参与（否则整屏泛红反而失去指示意义）。
-     下面这条规则只是兜底：实际颜色由 setAnc() 直接写到 .k / .tw / .v
-     自身的行内样式上，重绘路径最短，不依赖父节点类名去失效整棵子树。 */
-  .row.anc .k,
-  .row.anc .tw,
-  .row.anc .v { color: var(--ancestor); }
+  .anc-bar {
+    position: absolute; top: 0; left: 0; width: 100%; height: 1px;
+    background: var(--ancestor-bg);
+    transform-origin: 0 0;
+    opacity: 0;                 /* 默认隐藏，靠 opacity 切换 */
+    will-change: transform, opacity;
+  }
 
   /* 行内操作按钮：hover 时显示，横向滚动时吸附在右侧 */
   .acts { margin-left: auto; visibility: hidden; flex: none; user-select: none;
@@ -332,6 +331,27 @@
     box-shadow: 0 12px 30px -14px rgba(79,107,237,.7);
     padding: 7px 16px; border-radius: 20px; opacity: 0; transition: opacity .25s; pointer-events: none;
   }
+  /* ===== 自定义即时提示（替代原生 title）=====
+     原生 title tooltip 有 500~1000ms 固定延迟，且走浏览器 UI 层、JS 无法拦截，
+     表现为「鼠标停住 1 秒多才弹出」。这里用 mouseenter 立即显示、mouseleave 立即隐藏，
+     位置跟随鼠标，沉浸式无延迟。 */
+  #tip {
+    /* 必须显式 left/top=0：fixed 元素不写时按「静态位置」定位，
+       transform 会从文档流末尾偏移，浮层直接跑到屏幕外，肉眼看不到。 */
+    position: fixed; left: 0; top: 0; z-index: 9999; max-width: min(720px, 92vw); pointer-events: none;
+    background: #1e2430; color: #f0f2f6; border: 1px solid #3a4252;
+    box-shadow: 0 10px 28px -12px rgba(0,0,0,.55);
+    padding: 7px 11px; border-radius: 6px; font: 12px/1.6 var(--mono);
+    white-space: pre-wrap; word-break: break-word;
+    opacity: 0; visibility: hidden;   /* 不做淡入：用户要的是即时提示，0.08s 过渡也会被感知成延迟 */
+  }
+  #tip.show { opacity: 1; visibility: visible; }
+  /* 徽章悬浮窗：前 / 尾文本用亮黄底高亮，中间 JSON 片段用冷色区分 */
+  #tip .hl { background: #f6d365; color: #2b2200; border-radius: 2px; padding: 0 3px; font-weight: 600; }
+  #tip .jf { color: #9ad0ff; }
+  /* 省略标记要一眼看见：橙底加粗 + 写明省了多少字，避免单个 … 混在长文本里看不出来 */
+  #tip .omit { background: #ff7a59; color: #241000; border-radius: 3px; padding: 0 4px;
+    font-weight: 700; letter-spacing: .3px; }
   .toast.show { opacity: 1; }
 
   /* ===== 手机适配（≤640px）=====
@@ -365,7 +385,7 @@
 <body>
 <div id="app">
   <header>
-    <a class="brand" href=".." title="返回工具首页">JSON<span>Formatter</span></a>
+    <a class="brand" href=".." data-tip="返回工具首页">JSON<span>Formatter</span></a>
     <button class="primary" id="btnFormat">格式化</button>
     <button id="btnSample">示例</button>
     <button id="btnClear">清空</button>
@@ -386,9 +406,10 @@
       </select>
     </label>
     <label class="stat optional"><input type="checkbox" id="sortKeys" /> 排序键</label>
-    <label class="stat optional" title="把内容本身是 JSON 的字符串字段也解析成嵌套结构"><input type="checkbox" id="nested" /> 嵌套解析</label>
-    <label class="stat optional" title="字符串值里的 \n、\r\n、\r 显示为真实换行；字面的 \\n 不会被误判"><input type="checkbox" id="xnl" /> 展开换行</label>
+    <label class="stat optional" data-tip="把内容本身是 JSON 的字符串字段也解析成嵌套结构"><input type="checkbox" id="nested" /> 嵌套解析</label>
+    <label class="stat optional" data-tip="字符串值里的 \n、\r\n、\r 显示为真实换行；字面的 \\n 不会被误判"><input type="checkbox" id="xnl" /> 展开换行</label>
     <label class="stat optional"><input type="checkbox" id="wrap" checked /> 自动换行</label>
+    <label class="stat optional" data-tip="把全部行渲染进 DOM，可用 ⌘F 搜索 / 框选复制全文；大文档会明显变慢"><input type="checkbox" id="fullRender" /> 整篇渲染</label>
       <span class="sep hide-sm"></span>
     <span class="stat privacy-stat">全部在本地浏览器内完成，JSON 不会上传</span>
   </header>
@@ -413,7 +434,7 @@
       <div id="buildBar"><i></i></div>
       <div id="viewport">
         <div id="empty">解析结果会显示在这里<br />点击任意字段可查看 / 复制 JSONPath</div>
-        <div id="sizer"><div id="rows"></div></div>
+        <div id="sizer"><div id="ancLayer"></div><div id="rows"></div></div>
       </div>
     </section>
   </main>
@@ -424,6 +445,7 @@
   </div>
 </div>
 <div class="toast" id="toast"></div>
+<div id="tip"></div>
 
 <script>
 (() => {
@@ -432,6 +454,52 @@
   const $ = id => document.getElementById(id);
   const input = $("input"), viewport = $("viewport"), sizer = $("sizer"), rows = $("rows");
   const statusText = $("statusText"), pathBox = $("path"), stat = $("stat");
+
+  /* ===== 即时提示浮层（替代原生 title，消除 1 秒延迟）=====
+     事件委托绑在 document 上，任何带 data-tip 的元素悬浮即显示。
+     只写 textContent 与 transform，mouseover 本身不触发布局。 */
+  const tip = $("tip");
+  let tipTarget = null, tipHas = false;
+  function showTip(el, x, y) {
+    if (tipTarget !== el) {
+      // data-tip-html 由 JS 自己拼好并完成 HTML 转义，仅用于徽章的富文本提示；
+      // 其余元素仍走纯文本 data-tip，避免把任意文本当 HTML 解析。
+      const html = el.getAttribute("data-tip-html");
+      if (html) { tip.innerHTML = html; tipHas = true; }
+      else {
+        const txt = el.getAttribute("data-tip") || "";
+        tip.textContent = txt; tipHas = !!txt;
+      }
+      tipTarget = el;
+    }
+    if (!tipHas) { hideTip(); return; }
+    tip.classList.add("show");
+    // 先显示再量尺寸；offsetWidth 读一次，位置用 transform 写，避免逐次布局
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    let px = x + 14, py = y + 18;
+    if (px + w > innerWidth - 8) px = x - w - 14;
+    if (py + h > innerHeight - 8) py = y - h - 12;
+    tip.style.transform = `translate(${Math.max(8, px)}px,${Math.max(8, py)}px)`;
+  }
+  function hideTip() { if (tipTarget) { tip.classList.remove("show"); tipTarget = null; tipHas = false; } }
+  document.addEventListener("mouseover", e => {
+    const el = e.target.closest ? e.target.closest("[data-tip],[data-tip-html]") : null;
+    if (el) showTip(el, e.clientX, e.clientY); else if (tipTarget) hideTip();
+  });
+  document.addEventListener("mousemove", e => {
+    if (tipTarget) {
+      const w = tip.offsetWidth, h = tip.offsetHeight;
+      let px = e.clientX + 14, py = e.clientY + 18;
+      if (px + w > innerWidth - 8) px = e.clientX - w - 14;
+      if (py + h > innerHeight - 8) py = e.clientY - h - 12;
+      tip.style.transform = `translate(${Math.max(8, px)}px,${Math.max(8, py)}px)`;
+    }
+  }, { passive: true });
+  document.addEventListener("mouseout", e => {
+    const el = e.target.closest ? e.target.closest("[data-tip],[data-tip-html]") : null;
+    if (el && el === tipTarget) hideTip();
+  });
+  window.addEventListener("scroll", hideTip, true);
   /* ROW_H 是「未实测行的估算高度」，必须与 CSS 的 --row 一致，否则虚拟滚动的
      总高度会算错。这里只给一个兜底值，启动时会从 --row 真读一次（见文件末尾），
      这样调行高只需要改 CSS 一个地方。 */
@@ -440,9 +508,11 @@
   const CHUNK_MS = 7;
   const INDENT_STEP = 20;
   /* 行数不超过这个值时，整篇都渲染进 DOM（不用虚拟滚动）：这样浏览器自带的
-     「框选复制」和「⌘F 网页搜索」能覆盖全文，行为跟普通网页完全一致。
-     超过这个值才退回虚拟滚动，避免超大文档把 DOM 撑爆。 */
-  const FULL_LIMIT = 4000;
+     「框选复制」和「⌘F 网页搜索」能覆盖全文。
+     ★ 2026-12-10 从 4000 降到 600：真实 3000 行文档走 fullMode 时，每次折叠/展开
+     都要逐行读 3000 次 offsetWidth/offsetHeight（强制布局 135+43ms），交互 270ms。
+     虚拟滚动只渲染可见 ~50 行，交互降到几 ms。要全文搜索请用顶栏「整篇渲染」开关。 */
+  const FULL_LIMIT = 600;
   const GUTTER = 64;      // 行号列 52 + 行右侧留白 12，用于推算折行可用宽度
   const CHAR_W = 7.8;     // 13px 等宽字体的近似字符宽度，仅用于未实测行的高度估算
   const ID_RE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
@@ -470,29 +540,46 @@
   let indentText = "    ";
   /* 层级提示：当前悬停的节点，以及它的祖先链集合（不含根节点） */
   let hoverNode = null, hoverAnc = null;
-  /* 祖先链提示色：从 CSS 变量取，和 --ancestor 保持单一来源 */
-  let ancColor = "";
-  function ancHint() {
-    if (!ancColor) {
-      ancColor = getComputedStyle(document.documentElement)
-        .getPropertyValue("--ancestor").trim() || "#e5484d";
-    }
-    return ancColor;
+
+  /* ============================================================
+     祖先链高亮：合成层实现（2026-12-10）
+     旧实现给每个祖先行的 .k/.tw/.v 写行内 color，会触发样式重算 + 重绘，
+     鼠标快速划过时肉眼可见滞后。现在改成一组绝对定位的半透明条：
+       - 放在 #sizer（全高、不平移）里，Y 直接用 offs[idx]，滚动天然对齐；
+       - 只用 transform（translateY + scaleY）+ opacity 定位 / 显隐，全是合成器属性，
+         不触发 layout / paint，也不碰任何文字样式；
+       - 条池固定复用，hover 时只改几条 transform，开销与文档大小无关。
+     ============================================================ */
+  const ancLayer = $("ancLayer");
+  const ANC_MAX = 64;                 // 足够覆盖任意深度的祖先链（含首尾括号行）
+  const ancBars = [];
+  for (let i = 0; i < ANC_MAX; i++) {
+    const b = document.createElement("div");
+    b.className = "anc-bar";
+    ancLayer.appendChild(b);
+    ancBars.push(b);
   }
-  /* 给一行打 / 去「祖先链」标记。
-     除了在 .row 上挂 anc 类（CSS 里有一份同样的规则兜底），还把颜色直接
-     写到承载文字的三个 span 自身的行内样式上：改父节点的类名要靠引擎的
-     「样式失效集合」遍历子树才能确定该重画哪些后代，而改元素自身样式只
-     失效它自己 —— 重绘路径更短，也就不会出现「键名已恢复成蓝色、括号
-     还留着上一次的红色」这类残留。 */
-  function setAnc(el, on) {
-    if (el._ancOn === on) return;      // 状态没变就不写，避免滚动时反复改样式
-    el._ancOn = on;
-    el.classList.toggle("anc", on);
-    const c = on ? ancHint() : "";
-    el._k.style.color = c;
-    el._tw.style.color = c;
-    el._v.style.color = c;
+  let ancUsed = 0;                    // 本次实际用到的条数，多余的复用时隐藏
+  /* 把祖先链画成高亮条。只遍历可见的池化行（~52 行），头行 / 尾行都自然覆盖，
+     开销与文档总行数无关。行的绝对 Y 用 offs[el._idx]，滚动时天然对齐。 */
+  function paintAncLayer() {
+    let k = 0;
+    if (hoverAnc && hoverAnc.size) {
+      for (let i = 0; i < pool.length; i++) {
+        const el = pool[i];
+        if (el._shown === false || el._idx === undefined) continue;
+        if (!hoverAnc.has(el._n)) continue;
+        if (k >= ANC_MAX) break;
+        const b = ancBars[k++];
+        const y = offs[el._idx] || 0;
+        const h = heights[el._idx] || ROW_H;
+        // scaleY 拉伸 1px 高的条到行高；translate3d 强制走合成层
+        b.style.transform = `translate3d(0,${Math.round(y)}px,0) scaleY(${Math.round(h)})`;
+        b.style.opacity = "1";
+      }
+    }
+    for (let i = k; i < ancUsed; i++) ancBars[i].style.opacity = "0";
+    ancUsed = k;
   }
   let heights = [];       // 与 flat 对齐：每行高度（已渲染过为实测值，否则为估算值）
   let offs = [0];         // 累积偏移，长度 = heights.length + 1；offs[i] = 第 i 行的顶部坐标
@@ -940,7 +1027,9 @@
     building = !done;
     if (done) setBar(1); else setBar(barTarget ? flat.length / barTarget : 0);
     render();
-    if (done) restoreAnchor();
+    if (done) {
+      restoreAnchor();
+    }
     else requestAnimationFrame(() => pump(gen));
   }
 
@@ -959,7 +1048,8 @@
     const gen = restoreGen++;
     requestAnimationFrame(() => {
       if (gen !== restoreGen - 1) return;   // 已被更新的恢复请求取代
-      if (Math.abs(viewport.scrollTop - target) >= 1) viewport.scrollTop = target;
+      const willWrite = Math.abs(viewport.scrollTop - target) >= 1;
+      if (willWrite) viewport.scrollTop = target;
     });
   }
   let restoreGen = 0;
@@ -1092,9 +1182,9 @@
                 + '<span class="body">'
                 + '<span class="pre"><span class="ind"></span><span class="tw"></span>'
                 + '<span class="k"></span><span class="p"></span></span>'
-                + '<span class="val"><span class="edge pre"></span>'
+                + '<span class="val">'
                 + '<span class="v"></span><span class="badge"></span><span class="cm"></span>'
-                + '<span class="hint"></span><span class="edge post"></span></span>'
+                + '<span class="hint"></span></span>'
                 + '</span>'
                 + '<span class="acts">'
                 + '<button data-a="copy">复制</button><button data-a="path">路径</button>'
@@ -1104,8 +1194,8 @@
     d._pre = pre;
     d._ind = pre.children[0]; d._tw = pre.children[1];
     d._k = pre.children[2];   d._p = pre.children[3];
-    d._edgePre = val.children[0]; d._v = val.children[1]; d._badge = val.children[2];
-    d._cm = val.children[3];      d._hint = val.children[4]; d._edgePost = val.children[5];
+    d._v = val.children[0]; d._badge = val.children[1];
+    d._cm = val.children[2]; d._hint = val.children[3];
     d._tw.onclick = e => { e.stopPropagation(); if (d._n) toggle(d._n); };
     d._acts.onclick = e => {
       const b = e.target.closest("button");
@@ -1147,7 +1237,8 @@
     // 行数不多时把整篇都渲染进 DOM：这样浏览器自带的「框选复制」和「⌘F 网页搜索」
     // 能覆盖全文，和普通网页一致。构建过程中（building）始终走虚拟滚动，
     // 避免每构建一批行就把整篇重画一遍。
-    fullMode = !building && total > 0 && total <= FULL_LIMIT;
+    const limit = $("fullRender").checked ? Infinity : FULL_LIMIT;
+    fullMode = !building && total > 0 && total <= limit;
     const first = fullMode ? 0 : (total ? Math.max(0, rowAt(y) - OVERSCAN) : 0);
     const last = fullMode ? total : (total ? Math.min(total, rowAt(y + vh) + 1 + OVERSCAN) : 0);
     const need = Math.max(0, last - first);
@@ -1218,6 +1309,10 @@
       sizer.style.width = Math.max(viewport.clientWidth, maxRowWidth + 24) + "px";
     }
 
+    /* 偏移 / 高度可能已变（折叠、展开、折行），高亮条用绝对坐标定位，
+       这里同步一次保证条与行对齐；无祖先链时只是把 0 条复用隐藏，开销恒定。 */
+    if (hoverAnc && hoverAnc.size) paintAncLayer();
+
     if (!total) $("outInfo").textContent = "—";
     else if (building) $("outInfo").textContent = `${total.toLocaleString()} 行 · 构建中…`;
     else {
@@ -1225,10 +1320,10 @@
       $("outInfo").textContent =
         `${total.toLocaleString()} 行 / ${metricLines.toLocaleString()} 行 · ${metricNodes.toLocaleString()} 节点`
         + (fullMode ? "" : " · 虚拟滚动");
-      $("outInfo").title = fullMode
+      $("outInfo").setAttribute("data-tip", fullMode
         ? "全文已渲染：可以框选复制，浏览器搜索（⌘F）能命中全部内容"
         : `行数超过 ${FULL_LIMIT.toLocaleString()}，已启用虚拟滚动：DOM 里只有可见区域，`
-          + "浏览器搜索（⌘F）只能命中已渲染的可见行";
+          + "浏览器搜索（⌘F）只能命中已渲染的可见行；勾选顶栏「整篇渲染」可全文搜索");
     }
   }
 
@@ -1245,6 +1340,66 @@
     return n.idx >= childCount(p.raw) - 1 ? "" : ",";
   }
 
+  /* ===== 徽章悬浮内容（2026-12-10 改版）=====
+     取消 {/[ 前后的 ‹ › 图标：提取时丢掉的前后文本统一收进徽章的悬浮窗，
+     形如「前内容xxx  { JSON 预览 }  尾内容xxx」，前后用亮黄底高亮。
+     内容由 JS 拼装并转义后放进 data-tip-html，走上面的自定义即时 tooltip，
+     不用原生 title（原生有 500~1000ms 固定延迟）。
+     ★ paint 会被虚拟滚动反复调用，按 raw 对象缓存，避免重复拼串 / 大对象序列化。 */
+  const badgeTipCache = new WeakMap();
+  function escTip(s) {
+    return String(s).replace(/[&<>"']/g, c =>
+      c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" :
+      c === '"' ? "&quot;" : "&#39;");
+  }
+  /* 超长时省略「中间」而不是尾部：保留头尾各半，中间插一个醒目的标记，
+     并写明实际省略了多少字符 —— 单个 … 太不起眼，看不出哪里被省略了。
+     总长会因标记略超 max（标记本身约 10 字符），保留内容仍是头尾各半。 */
+  function clipTip(s, max) {
+    s = String(s);
+    if (s.length <= max) return s;
+    const head = Math.floor((max - 1) / 2);
+    const tail = max - 1 - head;
+    const mark = "…〔省略 " + (s.length - head - tail).toLocaleString() + " 字〕…";
+    // 用控制字符当占位：拼 HTML 时换成橙底 span，纯文本兜底时直接抹掉
+    return s.slice(0, head) + "\u0001" + mark + "\u0002" + s.slice(s.length - tail);
+  }
+  function tipHtml(s) {
+    return escTip(s).replace(/\u0001/g, '<span class="omit">').replace(/\u0002/g, "</span>");
+  }
+  function tipText(s) { return s.replace(/[\u0001\u0002]/g, ""); }
+  function setBadgeTip(badge, raw, org, info) {
+    const cacheable = !!raw && (typeof raw === "object" || typeof raw === "function");
+    let cached = cacheable ? badgeTipCache.get(raw) : null;
+    if (!cached) {
+      const pre = (info && info.pre) || "", post = (info && info.post) || "";
+      // 中间 JSON 优先从原文精确切出（pre/post 之外的部分）；嵌套合并导致切不出来时再序列化
+      let mid = "";
+      if ((pre || post) && typeof org === "string") {
+        const a = pre.length, b = org.length - post.length;
+        if (b > a) {
+          const frag = org.slice(a, b);
+          if (/^\s*[\[{]/.test(frag)) mid = frag;
+        }
+      }
+      if (!mid) { try { mid = JSON.stringify(raw) || ""; } catch (e) {} }
+      // 前/尾各 200、中间 JSON 600；不超过上限就原样显示，超过则省略中间、保留头尾
+      const cPre = clipTip(pre, 200), cMid = clipTip(mid, 600), cPost = clipTip(post, 200);
+      cached = {
+        html: (pre ? '前内容：<span class="hl">' + tipHtml(cPre) + "</span>  " : "")
+            + '<span class="jf">' + tipHtml(cMid) + "</span>"
+            + (post ? '  尾内容：<span class="hl">' + tipHtml(cPost) + "</span>" : ""),
+        text: (pre ? "前内容：" + tipText(cPre) + "  " : "") + tipText(cMid) + (post ? "  尾内容：" + tipText(cPost) : "")
+      };
+      if (cacheable) badgeTipCache.set(raw, cached);
+    }
+    if (badge._tipHtml !== cached.html) {
+      badge._tipHtml = cached.html;
+      badge.setAttribute("data-tip-html", cached.html);
+      badge.setAttribute("data-tip", cached.text);
+    }
+  }
+
   function paint(el, n, r, lineNo) {
     /* 内容签名：同一池化行被复用到「相同的句柄 + role」时视为内容未变，
        render() 就能跳过 offsetHeight 读取（fullMode 下 3091 行逐个读会触发整轮 layout）。
@@ -1253,10 +1408,10 @@
     el._role = r;
     el._raw = n.raw;
     el._n = n;
+    el._idx = lineNo - 1;              // 对应的 flat 下标，供合成层高亮条定位
     el._sameContent = sameContent;
     el.classList.toggle("sel", n === selected);
-    // 祖先链提示：容器的头行与尾行一起标（首尾括号成对变色），根节点不在 hoverAnc 里
-    setAnc(el, !!hoverAnc && hoverAnc.has(n));
+    // 祖先链高亮走独立合成层（paintAncLayer），不再逐行写文字颜色
     el._ln.textContent = lineNo;
 
     /* ★ 内容没变就直接返回：跳过下面十几次 textContent / className 写入。
@@ -1294,23 +1449,23 @@
     if (r === 2) {
       v.className = "v c";
       v.textContent = Array.isArray(n.raw) ? "]" : "}";
-      v.title = "";
+      v.removeAttribute("data-tip");
     } else if (r === 1) {
       const org = originStr.get(n.raw);
       v.className = "v c" + (org !== undefined ? " promoted" : "");
       v.textContent = Array.isArray(n.raw) ? "[" : "{";
-      v.title = org !== undefined ? "原本是一个 JSON 字符串，已解析为嵌套结构" : "";
+      v.setAttribute("data-tip", org !== undefined ? "原本是一个 JSON 字符串，已解析为嵌套结构" : "");
     } else if (isC) {
       // 折叠 / 空容器：{} 或 []，并在后面标注元素个数
       const c2 = childCount(n.raw);
       const org = originStr.get(n.raw);
       v.className = "v c" + (org !== undefined ? " promoted" : "");
       v.textContent = Array.isArray(n.raw) ? "[]" : "{}";
-      v.title = org !== undefined
+      v.setAttribute("data-tip", org !== undefined
         ? "原本是一个 JSON 字符串，已解析为嵌套结构"
-        : (c2 ? c2 + " 项（点击 ▸ 展开）" : "");
+        : (c2 ? c2 + " 项（点击 ▸ 展开）" : ""));
     } else if (n.raw === null) {
-      v.className = "v nl"; v.textContent = "null"; v.title = "";
+      v.className = "v nl"; v.textContent = "null"; v.removeAttribute("data-tip");
     } else if (typeof n.raw === "string") {
       // 用 JSON 转义，不能用 HTML 转义
       const s = JSON.stringify(n.raw);
@@ -1323,11 +1478,11 @@
         x = s.replace(/\\r\\n|\\n|\\r|\\\\/g, m => (m === "\\\\") ? m : "\n");
       v.className = "v s" + (x ? " xnl" : "");
       v.textContent = x || s;
-      v.title = "";
+      v.removeAttribute("data-tip");
     } else if (typeof n.raw === "number") {
-      v.className = "v num"; v.textContent = String(n.raw); v.title = "";
+      v.className = "v num"; v.textContent = String(n.raw); v.removeAttribute("data-tip");
     } else {
-      v.className = "v b"; v.textContent = String(n.raw); v.title = "";
+      v.className = "v b"; v.textContent = String(n.raw); v.removeAttribute("data-tip");
     }
     el._cm.textContent = commaOf(n, r);
 
@@ -1340,8 +1495,8 @@
 
     /* ===== 来源标记 =====
        徽章跟在开括号后面：字符串解析出来的标「字符串 JSON」，从文本提取的标「提取 JSON」。
-       前后被丢掉的文本用箭头图标标在 {/[ 前、}/] 后，悬停看全文；某一侧为空就不显示该图标。
-       ★ 这些元素全部 user-select:none，不进框选复制，保证复制出来仍是干净 JSON。 */
+       被丢掉的前后文本不再放箭头图标，全部收进徽章的自定义悬浮窗（前/尾高亮）。
+       ★ 徽章 user-select:none，不进框选复制，保证复制出来仍是干净 JSON。 */
     const info = isC ? srcInfo.get(n.raw) : undefined;
     let badgeText = "";
     if (org !== undefined && r !== 2) {
@@ -1349,34 +1504,21 @@
     }
     el._badge.textContent = badgeText;
     el._badge.className = badgeText ? "badge" : "badge none";
-
-    const showPre = !!(info && info.pre && r === 1);       // 只在容器头行的 {/[ 前
-    const showPost = !!(info && info.post && isTail);      // 只在容器尾行的 }/] 后
-    el._edgePre.className = "edge pre" + (showPre ? "" : " none");
-    el._edgePre.title = showPre ? "JSON 之前的文本：" + info.pre : "";
-    el._edgePost.className = "edge post" + (showPost ? "" : " none");
-    el._edgePost.title = showPost ? "JSON 之后的文本：" + info.post : "";
+    if (badgeText) setBadgeTip(el._badge, n.raw, org, info);
+    else {
+      el._badge.removeAttribute("data-tip");
+      el._badge.removeAttribute("data-tip-html");
+      // 池化行复用：清掉缓存标记，否则下次同样内容时 setBadgeTip 会误判「没变」而不再写属性
+      delete el._badge._tipHtml;
+      if (tipTarget === el._badge) hideTip();
+    }
 
     el._acts.classList.toggle("off", isTail);       // 右括号行不提供操作
     el._acts.children[3].disabled = n === root;     // 根节点不可删除
   }
 
-  /* ============================================================
-     层级提示：悬停任意字段，把它所在的整条祖先链染色
-     - 只在「悬停的那一行」变化时重算，再逐行 toggle 类名
-       （可见行只有几十个，开销可忽略）
-     - 滚动后新渲染出来的行由 paint() 依据 hoverAnc 自动补上标记
-     ============================================================ */
-  function applyAnc() {
-    for (let i = 0; i < pool.length; i++) {
-      const el = pool[i];
-      /* ★ 跳过隐藏的复用行：虚拟滚动下 pool 里的行会被反复复用，
-         display:none 的那些既看不见、_n 也早已失效，对它们跑 Set.has + 写样式是纯浪费。 */
-      if (el._shown === false) continue;
-      setAnc(el, !!hoverAnc && hoverAnc.has(el._n));
-    }
-  }
-
+  /* 悬停节点变化：只重算祖先集合，再让合成层画几条。
+     不再遍历 pool 改行样式 —— 高亮条用绝对坐标，滚动时天然对齐。 */
   function setHoverNode(node) {
     if (node === hoverNode) return;
     hoverNode = node;
@@ -1386,7 +1528,7 @@
       for (let p = node.parent; p && p !== root; p = p.parent) s.add(p);
       if (s.size) hoverAnc = s;
     }
-    applyAnc();
+    paintAncLayer();
   }
 
   // 记住鼠标位置：行是复用的，滚动 / 重排后必须按坐标重新定位，
@@ -1399,7 +1541,7 @@
   }
 
   /* ★ 悬浮用 rAF 节流（2026-12-10）：
-     原来每个 mousemove 都同步跑一遍 applyAnc（遍历全部行 + 可能写样式），
+     原来每个 mousemove 都同步跑一遍祖先链染色（遍历全部行 + 写文字样式），
      鼠标快速划过时一帧内能触发十几次，视觉上就是「跟着卡」。
      现在只记坐标和候选节点，一帧最多算一次；鼠标停下时最后一次一定会落到正确的行。 */
   let hoverRaf = 0, hoverCandidate;
@@ -1596,35 +1738,43 @@
     startBuild(false);
     pathBox.textContent = "";
     setStatus(msg);
-    stat.textContent = stat.title = "就绪";
+    stat.textContent = "就绪"; stat.removeAttribute("data-tip");
     $("inInfo").textContent = "粘贴 JSON 文本，或导入文件";
   }
 
+  /* 「格式化 / 压缩」按钮会先把输入规范化成纯 JSON 再调 parseAndRender，
+     顶层 extract 的前后文就在这一步丢了 —— 徽章不出现，悬浮窗自然无从谈起。
+     用 pendingSrc 把原始来源（含未规范化的原文）带过这一次解析。 */
+  let pendingSrc = null;
+
   function parseAndRender() {
     const txt = input.value;
-    if (!txt.trim()) return resetView("等待输入…");
+    if (!txt.trim()) { pendingSrc = null; return resetView("等待输入…"); }
 
     const t0 = performance.now();
     // 多级回退：直接 → 解转义 → 提取文本里的 JSON（见 smartParse）
     const res = smartParse(txt);
+    const tParse = performance.now() - t0;
+    const src = pendingSrc ? Object.assign({}, res, pendingSrc) : res;
+    pendingSrc = null;
     if (!res) {
       data = null; root = null; metricsValid = false; startBuild(false);
       let msg = "解析失败：无法解析，且解转义 / 提取后仍不是合法 JSON";
       try { JSON.parse(txt); } catch (e) { msg = "解析失败：" + e.message; }
       setStatus(msg, true);
-      stat.textContent = stat.title = "解析失败";
+      stat.textContent = "解析失败"; stat.removeAttribute("data-tip");
       return;
     }
     const parsed = res.value;
-    const autoHow = res.how ? (HOW_LABEL[res.how] || res.how) : "";
-    const tParse = performance.now() - t0;
+    const autoHow = src.how ? (HOW_LABEL[src.how] || src.how) : "";
 
-    // 顶层若是从文本里提取出来的，记下前后文供渲染显示图标 + 徽章。
+    // 顶层若是从文本里提取出来的，记下前后文供渲染显示徽章 + 悬浮窗。
     // ★ originStr 也要写：渲染层的徽章判断认的是它，只写 srcInfo 不会出现徽章。
-    if (res.how === "extract") {
-      srcInfo.set(parsed, { kind: "extract", pre: res.pre, post: res.post });
-      if (isObj(parsed)) originStr.set(parsed, txt.trim());
-      if (isObj(parsed)) originStrRaw.set(parsed, txt.trim());
+    // ★ 必须用 src.rawText（格式化前的原文）而不是 txt，否则悬浮窗里切不出中间 JSON 片段。
+    if (src.how === "extract") {
+      srcInfo.set(parsed, { kind: "extract", pre: src.pre, post: src.post });
+      if (isObj(parsed)) originStr.set(parsed, src.rawText || txt.trim());
+      if (isObj(parsed)) originStrRaw.set(parsed, src.rawText || txt.trim());
     }
     data = parsed;
     metricsValid = false;
@@ -1650,7 +1800,7 @@
     stat.textContent = `解析 ${fmtMs(tParse)} · 建树 ${fmtMs(tBuild)}`
       + (autoHow ? ` · 自动${autoHow}` : "")
       + (nestedCount ? ` · 嵌套 ${nestedCount.toLocaleString()} 处 ${fmtMs(nestedMs)}` : "");
-    stat.title = stat.textContent;      // 被省略号截断时可悬停看全量
+    stat.setAttribute("data-tip", stat.textContent);   // 被省略号截断时可即时悬停看全量
     setStatus(building ? "解析成功，正在渲染…"
       : (autoHow || nestedCount)
         ? `解析成功${autoHow ? " · 自动" + autoHow : ""}`
@@ -1669,6 +1819,8 @@
     try { out = stringify(res.value, $("sortKeys").checked); }
     catch (e) { setStatus("序列化失败：" + e.message, true); return toast("序列化失败"); }
     input.value = out;
+    pendingSrc = res.how === "extract"
+      ? { how: res.how, pre: res.pre, post: res.post, rawText: txt } : null;
     parseAndRender();
     const how = res.how ? " · 自动" + (HOW_LABEL[res.how] || res.how) : "";
     setStatus(`格式化完成${how} · ${fmtMs(performance.now() - t0)} · 输出 ${fmtBytes(bytes(out))}`);
@@ -1681,6 +1833,8 @@
     if (!res) { setStatus("解析失败：解转义 / 提取后仍不是合法 JSON", true); return toast("解析失败"); }
     const out = JSON.stringify(res.value);
     input.value = out;
+    pendingSrc = res.how === "extract"
+      ? { how: res.how, pre: res.pre, post: res.post, rawText: txt } : null;
     parseAndRender();                 // 同步刷新结果面板，避免与输入框不一致
     setStatus(`已压缩显示 · 输出 ${fmtBytes(bytes(out))}`);
   };
@@ -1749,6 +1903,9 @@
      startBuild(true) 走锚点保滚动，长文档里切开关不跳顶 */
   $("xnl").onchange = e => {
     nlExpand = e.target.checked;
+    if (input.value.trim()) startBuild(true);
+  };
+  $("fullRender").onchange = () => {
     if (input.value.trim()) startBuild(true);
   };
 
