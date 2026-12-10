@@ -840,7 +840,16 @@
   /* ============================================================
      分片构建 JSON 文本视图（每帧最多 7ms）
      ============================================================ */
-  function push(n, r) { flat.push(n); role.push(r); }
+  function push(n, r) {
+    if (!flatIndex.has(n)) flatIndex.set(n, flat.length);   // 记头行位置，尾行不覆盖
+    flat.push(n); role.push(r);
+  }
+
+  /* ★ 句柄 → flat 下标的索引，供 restoreAnchor O(1) 定位。
+     原写法在 restoreAnchor 里对每个祖先做 flat.indexOf(n)，11002 行时
+     一次折叠/展开最多线性扫 20 层（每层 O(n)），是可观的浪费。
+     索引只在 startBuild 清空 flat 时一起清，push 时顺手登记，不额外遍历。 */
+  let flatIndex = new Map();
 
   let buildGen = 0;   // 构建链世代号：构建中途重入 startBuild 时，旧 rAF 链到期自动失效
 
@@ -857,6 +866,7 @@
       anchor = flat[Math.min(rowAt(viewport.scrollTop), flat.length - 1)];
 
     flat = []; role = [];
+    flatIndex = new Map();
     maxRowWidth = 0;
     heights = []; offs = [0]; totalH = 0;    // 行内容已变，实测高度全部作废
     building = false;
@@ -917,8 +927,9 @@
   function restoreAnchor() {
     if (!anchor) { viewport.scrollTop = 0; return; }
     let n = anchor, idx = -1;
-    while (n) { idx = flat.indexOf(n); if (idx >= 0) break; n = n.parent; }
-    viewport.scrollTop = idx < 0 ? 0 : offs[idx];
+    // ★ 用 flatIndex O(1) 找头行；原 flat.indexOf 是 O(n)，折叠/展开时逐层父节点各扫一遍
+    while (n) { const i = flatIndex.get(n); if (i !== undefined) { idx = i; break; } n = n.parent; }
+    viewport.scrollTop = idx < 0 ? 0 : (offs[idx] || 0);
     anchor = null;
   }
 
@@ -1293,6 +1304,9 @@
   function applyAnc() {
     for (let i = 0; i < pool.length; i++) {
       const el = pool[i];
+      /* ★ 跳过隐藏的复用行：虚拟滚动下 pool 里的行会被反复复用，
+         display:none 的那些既看不见、_n 也早已失效，对它们跑 Set.has + 写样式是纯浪费。 */
+      if (el._shown === false) continue;
       setAnc(el, !!hoverAnc && hoverAnc.has(el._n));
     }
   }
@@ -1318,12 +1332,26 @@
     setHoverNode(row ? row._n : null);
   }
 
+  /* ★ 悬浮用 rAF 节流（2026-12-10）：
+     原来每个 mousemove 都同步跑一遍 applyAnc（遍历全部行 + 可能写样式），
+     鼠标快速划过时一帧内能触发十几次，视觉上就是「跟着卡」。
+     现在只记坐标和候选节点，一帧最多算一次；鼠标停下时最后一次一定会落到正确的行。 */
+  let hoverRaf = 0, hoverCandidate;
   rows.addEventListener("mousemove", e => {
     hoverPt = { x: e.clientX, y: e.clientY };
     const row = e.target.closest ? e.target.closest(".row") : null;
-    setHoverNode(row ? row._n : null);
+    hoverCandidate = row ? row._n : null;
+    if (hoverRaf) return;
+    hoverRaf = requestAnimationFrame(() => {
+      hoverRaf = 0;
+      setHoverNode(hoverCandidate);
+    });
   });
-  rows.addEventListener("mouseleave", () => { hoverPt = null; setHoverNode(null); });
+  rows.addEventListener("mouseleave", () => {
+    hoverPt = null; hoverCandidate = null;
+    if (hoverRaf) { cancelAnimationFrame(hoverRaf); hoverRaf = 0; }
+    setHoverNode(null);
+  });
 
   let scrollRaf = 0;
   viewport.addEventListener("scroll", () => {
@@ -1616,10 +1644,11 @@
   $("btnCollapse").onclick = () => {
     if (!root) return;
     allOpen = false; overrides = 0;
-    eachCreated(h => {
-      h.user = null;
-      if (h !== root) { h._kids = null; h._keys = null; h._count = 0; }
-    });
+    /* ★ 不再清空 _kids / _keys：原来折叠时把 8001 个句柄的子节点缓存全丢，
+       展开时又得全部重建，这就是「展开非常慢」的根因。
+       保留缓存后展开几乎瞬时；代价只是折叠期间这些句柄继续占内存 ——
+       相对重建几万个节点的卡顿，这点内存完全值得。 */
+    eachCreated(h => { h.user = null; });
     startBuild(true);
   };
 
