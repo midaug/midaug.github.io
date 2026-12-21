@@ -88,9 +88,10 @@
   .stat { color: var(--text-2); font-size: 12px; white-space: nowrap; flex: none; }
   .stat input[type="checkbox"] { accent-color: var(--accent); cursor: pointer; vertical-align: -1px; margin-right: 2px; }
 
-  /* 性能统计：贴在结果区标题栏行尾，单行，空间不足时省略号截断 */
+  /* 性能统计：紧跟 outInfo 成组靠右（不再 margin-left:auto 单独顶到最右），
+     单行，空间不足时省略号截断 */
   .stat.perf {
-    margin-left: auto; padding-left: 12px;
+    margin-left: 12px; padding-left: 0;
     flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;
   }
 
@@ -106,10 +107,31 @@
   .pane-head {
     display: flex; align-items: center; gap: 8px; padding: 6px 10px;
     background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 12px; color: var(--text-2);
-    flex: none; overflow: hidden;
+    flex: none; overflow: hidden; flex-wrap: wrap;
   }
   .pane-head b, .pane-head #outInfo { flex: none; white-space: nowrap; }
-  .pane-head b { color: var(--text); font-weight: 600; }
+  /* 「结果」标签 margin-left:auto 把「结果 + outInfo + stat」整组推到右边，
+     搜索框组（.search-group）独占最左 */
+  .pane-head b { color: var(--text); font-weight: 600; margin-left: auto; }
+
+  /* ===== 结果区搜索（2026-12-21）=====
+     搜索框嵌在结果区标题行（outInfo 之后）：虚拟滚动下浏览器 ⌘F 只能命中已渲染的
+     可见行，这里在数据层遍历 flat 匹配「键名 + 标量值」，替代「整篇渲染」的全文
+     搜索价值。整篇渲染开关保留，供需要框选复制全文的用户手动开。 */
+  /* 搜索框组：框 + ‹ › + 计数 紧凑排列（gap 3px 让按钮贴着框），整体在「结果」标签后、
+     行数信息之前。搜索框固定窄宽，不再占满中间。 */
+  .search-group { display: flex; align-items: center; gap: 3px; flex: 0 1 auto; min-width: 0; }
+  .pane-head input[type="search"] {
+    width: 170px; min-width: 80px; flex: 0 1 auto; font: inherit; font-size: 12px;
+    background: var(--panel); color: var(--text); border: 1px solid var(--border-2);
+    border-radius: 6px; padding: 3px 8px; outline: 0;
+  }
+  .pane-head input[type="search"]:focus { border-color: var(--accent); }
+  .pane-head .search-count {
+    font-size: 12px; color: var(--text-2); white-space: nowrap; flex: none;
+    min-width: 40px; text-align: center; font-variant-numeric: tabular-nums;
+  }
+  .pane-head button { padding: 2px 7px; line-height: 1.2; font-size: 13px; flex: none; }
 
   textarea {
     flex: 1; width: 100%; resize: none; border: 0; outline: 0; padding: 10px 12px;
@@ -171,6 +193,13 @@
      注释 .hint、按钮 .acts 都不参与选中），复制出来就是干净的 JSON。 */
   .row:hover { background: var(--hover); }
   .row.sel { background: var(--accent-soft); }
+  /* 匹配行高亮（2026-12-21）：必须排在 :hover/.sel 之后才能压住交互态
+     （特异性同为 0,2,0 时后定义者赢）。底色优先，当前匹配再加左侧 accent 竖条。 */
+  .row.match, .row.match:hover { background: var(--accent-soft); }
+  .row.cur-match, .row.cur-match:hover {
+    background: var(--accent-soft);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
   /* 行内容容器：拆成「前缀（缩进 / 折叠箭头 / 键名）」与「值」两块。
      值单独成块，折行时续行自然悬挂对齐到值的起始列，缩进层级不会丢。
      两块都用 inline-block 而不是 flex item —— flex 布局下浏览器自带的复制
@@ -409,7 +438,7 @@
     <label class="stat optional" data-tip="把内容本身是 JSON 的字符串字段也解析成嵌套结构"><input type="checkbox" id="nested" checked /> 嵌套解析</label>
     <label class="stat optional" data-tip="字符串值里的 \n、\r\n、\r 显示为真实换行；字面的 \\n 不会被误判"><input type="checkbox" id="xnl" checked /> 展开换行</label>
     <label class="stat optional"><input type="checkbox" id="wrap" checked /> 自动换行</label>
-    <label class="stat optional" data-tip="把全部行渲染进 DOM，可用 ⌘F 搜索 / 框选复制全文；大文档会明显变慢"><input type="checkbox" id="fullRender" checked /> 整篇渲染</label>
+    <label class="stat optional" data-tip="把全部行渲染进 DOM，可框选复制全文；大文档会明显变慢。日常全文搜索用结果区上方的搜索框即可"><input type="checkbox" id="fullRender" /> 整篇渲染</label>
       <span class="sep hide-sm"></span>
     <span class="stat privacy-stat">全部在本地浏览器内完成，JSON 不会上传</span>
   </header>
@@ -427,6 +456,12 @@
 
     <section class="pane right">
       <div class="pane-head">
+        <span class="search-group">
+          <input type="search" id="search" placeholder="搜索键名 / 值…" autocomplete="off" spellcheck="false" />
+          <button id="searchPrev" title="上一个匹配（Shift+Enter）" aria-label="上一个匹配">‹</button>
+          <button id="searchNext" title="下一个匹配（Enter）" aria-label="下一个匹配">›</button>
+          <span class="search-count" id="searchCount"></span>
+        </span>
         <b>结果</b>
         <span id="outInfo">—</span>
         <span class="stat perf" id="stat">就绪</span>
@@ -970,6 +1005,11 @@
     else if (flat.length && !building)
       anchor = flat[Math.min(rowAt(viewport.scrollTop), flat.length - 1)];
 
+    // 记住当前搜索匹配的句柄：下面 flat 清空后下标失效，句柄跨重建稳定，
+    // pump 完成后据此把「当前在看哪一处」停回去（computeMatches 的 keepHandle）
+    pendingSearchHandle = (searchQuery && searchIdx >= 0 && searchMatches.length)
+      ? flat[searchMatches[searchIdx]] : null;
+
     flat = []; role = [];
     flatIndex = new Map();
     maxRowWidth = 0;
@@ -1025,7 +1065,13 @@
     }
     const done = stack.length === 0;
     building = !done;
-    if (done) setBar(1); else setBar(barTarget ? flat.length / barTarget : 0);
+    if (done) {
+      setBar(1);
+      // 行序列变了（折叠/展开/删除），搜索匹配重算；高亮由下面的 render 应用。
+      // 用 startBuild 记住的句柄停回原匹配，句柄失效（被折叠隐藏）则回到第一个。
+      if (searchQuery) computeMatches(pendingSearchHandle);
+      pendingSearchHandle = null;
+    } else setBar(barTarget ? flat.length / barTarget : 0);
     render();
     if (done) {
       restoreAnchor();
@@ -1411,6 +1457,10 @@
     el._idx = lineNo - 1;              // 对应的 flat 下标，供合成层高亮条定位
     el._sameContent = sameContent;
     el.classList.toggle("sel", n === selected);
+    // 搜索匹配高亮：必须在 sameContent 早退之前更新，否则搜索开始/结束时
+    // 内容未变的行高亮不会刷新（池化行复用的经典坑）
+    el.classList.toggle("match", searchMatchSet.has(lineNo - 1));
+    el.classList.toggle("cur-match", searchMatches[searchIdx] === lineNo - 1);
     // 祖先链高亮走独立合成层（paintAncLayer），不再逐行写文字颜色
     el._ln.textContent = lineNo;
 
@@ -1600,6 +1650,77 @@
     } else render();
   }
 
+  /* ============================================================
+     页内搜索（2026-12-21）
+     虚拟滚动下浏览器 ⌘F 只能命中已渲染的可见行；这里在数据层遍历 flat
+     匹配「键名 + 标量值」，配合高亮 / 计数 / 跳转，替代「整篇渲染」的全文
+     搜索价值。整篇渲染开关保留，供需要框选复制全文的用户手动开。
+     ============================================================ */
+  const searchInput = $("search"), searchCount = $("searchCount");
+  let searchQuery = "";
+  let searchMatches = [];                 // 命中的 flat 下标（升序）
+  let searchMatchSet = new Set();        // 同上下标集合，供 paint O(1) 判命中
+  let searchIdx = -1;                    // 当前匹配在 searchMatches 中的位置
+  let pendingSearchHandle = null;        // startBuild 清空 flat 前记住的当前匹配句柄
+
+  function updateSearchUI() {
+    if (!searchQuery) { searchCount.textContent = ""; return; }
+    searchCount.textContent = searchMatches.length
+      ? (searchIdx + 1) + " / " + searchMatches.length
+      : "无匹配";
+  }
+
+  // 遍历 flat 重新匹配。keepHandle：折叠/展开/删除后行序列变、下标失效，
+  // 用句柄（跨重建稳定）记住「当前在看哪一处」，重匹配后尽量停回它。
+  function computeMatches(keepHandle) {
+    const q = searchInput.value.trim().toLowerCase();
+    searchQuery = q;
+    searchMatches = [];
+    searchMatchSet = new Set();
+    if (q) {
+      for (let i = 0; i < flat.length; i++) {
+        const n = flat[i];
+        const key = n.key != null ? String(n.key).toLowerCase() : "";
+        let val = "";
+        if (!isObj(n.raw)) val = String(n.raw).toLowerCase();   // 容器行只匹配键名
+        if (key.indexOf(q) >= 0 || val.indexOf(q) >= 0) {
+          searchMatches.push(i);
+          searchMatchSet.add(i);
+        }
+      }
+    }
+    if (keepHandle && searchMatches.length) {
+      const at = flatIndex.get(keepHandle);
+      const pos = at !== undefined ? searchMatches.indexOf(at) : -1;
+      searchIdx = pos >= 0 ? pos : 0;
+    } else {
+      searchIdx = searchMatches.length ? 0 : -1;
+    }
+    updateSearchUI();
+  }
+
+  // 滚动到当前匹配行；虚拟滚动下 scroll 事件驱动 render 渲染出该行
+  function gotoMatch() {
+    if (searchIdx < 0 || searchIdx >= searchMatches.length) return;
+    viewport.scrollTop = offs[searchMatches[searchIdx]] || 0;
+  }
+
+  function searchJump(step) {
+    if (!searchMatches.length) return;
+    searchIdx = (searchIdx + step + searchMatches.length) % searchMatches.length;
+    updateSearchUI();
+    gotoMatch();
+    render();
+  }
+
+  // 数据被替换 / 清空时调用：旧匹配基于旧 flat，全部失效
+  function clearSearch() {
+    searchInput.value = "";
+    searchQuery = ""; searchMatches = []; searchMatchSet = new Set(); searchIdx = -1;
+    pendingSearchHandle = null;
+    updateSearchUI();
+  }
+
   function toggle(n) {
     if (!isObj(n.raw) || childCount(n.raw) === 0) return;   // 空容器无需展开/折叠
     n.user = !n.open;
@@ -1733,6 +1854,7 @@
   function setStatus(msg, isErr) { statusText.textContent = msg; statusText.className = isErr ? "err" : ""; }
 
   function resetView(msg) {
+    clearSearch();
     data = null; root = null; selected = null;
     metricsValid = false;
     startBuild(false);
@@ -1750,6 +1872,7 @@
   function parseAndRender() {
     const txt = input.value;
     if (!txt.trim()) { pendingSrc = null; return resetView("等待输入…"); }
+    clearSearch();   // 数据要变了，搜索匹配全部失效
 
     const t0 = performance.now();
     // 多级回退：直接 → 解转义 → 提取文本里的 JSON（见 smartParse）
@@ -1908,6 +2031,24 @@
   $("fullRender").onchange = () => {
     if (input.value.trim()) startBuild(true);
   };
+
+  /* 搜索框：输入防抖即搜；Enter / Shift+Enter 或 ‹ › 按钮跳转；Esc 清空。
+     搜索在数据层遍历 flat，虚拟滚动下也能搜全文并跳转。 */
+  let searchDebounce = 0;
+  searchInput.addEventListener("input", () => {
+    clearTimeout(searchDebounce);
+    searchDebounce = setTimeout(() => {
+      computeMatches(null);
+      render();
+      gotoMatch();
+    }, 150);
+  });
+  searchInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); searchJump(e.shiftKey ? -1 : 1); }
+    else if (e.key === "Escape") { searchInput.value = ""; computeMatches(null); render(); }
+  });
+  $("searchPrev").onclick = () => searchJump(-1);
+  $("searchNext").onclick = () => searchJump(1);
 
   let idle;
   function scheduleParse() {
