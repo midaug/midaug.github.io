@@ -38,7 +38,8 @@
     --promoted-bd: rgba(154,63,191,.28);
     --err: #d1242f;
     --ancestor: #e5484d;   /* 悬停时祖先链的层级提示色 */
-    --ancestor-bg: rgba(229,72,77,.15);  /* 合成层高亮条：半透明淡红底 */
+    --ancestor-bg: rgba(229,72,77,.15);  /* 层级提示的半透明淡红（历史：合成层高亮条用） */
+    --ancestor-soft: rgb(251,228,228);   /* 行底色用：--ancestor-bg 叠在不透明 --panel 上的混合值（行背景不透明，不能直接叠半透明色） */
 
     /* 行高：一屏能放多少行的唯一旋钮。JS 的 ROW_H 会在启动时从它读一次，
        所以改这一个值就够，不需要同步改脚本。
@@ -191,6 +192,9 @@
   }
   /* 结果区文字可以像普通网页一样框选复制（行号 .ln、折叠箭头 .tw、
      注释 .hint、按钮 .acts 都不参与选中），复制出来就是干净的 JSON。 */
+  /* 祖先链层级提示：直接给行染底色（2026-12-22 改，见分册）。
+     必须排在 :hover / .sel / .match 之前 —— 交互态与搜索高亮压过层级提示。 */
+  .row.anc { background: var(--ancestor-soft); }
   .row:hover { background: var(--hover); }
   .row.sel { background: var(--accent-soft); }
   /* 匹配行高亮（2026-12-21）：必须排在 :hover/.sel 之后才能压住交互态
@@ -308,26 +312,7 @@
   }
   .badge.none { display: none; }
 
-  /* ===== 层级提示（合成层实现）=====
-     鼠标悬停任意一行，把它所在的整条祖先链用淡红底标出。
-     旧实现是给每行的 .k/.tw/.v 写行内 color —— 会发生样式重算 + 重绘，
-     鼠标快速划过时肉眼可见滞后。现在改成一层独立的高亮条：每条是
-     position:absolute 的薄片，只用 transform 定位 / scaleY 定高 / opacity 显隐，
-     全是合成器属性，不触发 layout、不触发 paint、不碰任何文字样式。
-     will-change 让每条常驻合成层，首次显示也不会有光栅化延迟。 */
-  #ancLayer {
-    position: absolute; top: 0; left: 0; right: 0; bottom: 0;
-    pointer-events: none;
-    z-index: 0;                 /* 垫在文字下面，只透出底色 */
-    overflow: hidden;
-  }
-  .anc-bar {
-    position: absolute; top: 0; left: 0; width: 100%; height: 1px;
-    background: var(--ancestor-bg);
-    transform-origin: 0 0;
-    opacity: 0;                 /* 默认隐藏，靠 opacity 切换 */
-    will-change: transform, opacity;
-  }
+  /* 层级提示（.row.anc）：直接给行染底色，细则见 .row.anc 规则与分册。 */
 
   /* 行内操作按钮：hover 时显示，横向滚动时吸附在右侧 */
   .acts { margin-left: auto; visibility: hidden; flex: none; user-select: none;
@@ -458,8 +443,8 @@
       <div class="pane-head">
         <span class="search-group">
           <input type="search" id="search" placeholder="搜索键名 / 值…" autocomplete="off" spellcheck="false" />
-          <button id="searchPrev" title="上一个匹配（Shift+Enter）" aria-label="上一个匹配">‹</button>
-          <button id="searchNext" title="下一个匹配（Enter）" aria-label="下一个匹配">›</button>
+          <button id="searchPrev" data-tip="上一个匹配（Shift+Enter）" aria-label="上一个匹配">‹</button>
+          <button id="searchNext" data-tip="下一个匹配（Enter）" aria-label="下一个匹配">›</button>
           <span class="search-count" id="searchCount"></span>
         </span>
         <b>结果</b>
@@ -469,7 +454,7 @@
       <div id="buildBar"><i></i></div>
       <div id="viewport">
         <div id="empty">解析结果会显示在这里<br />点击任意字段可查看 / 复制 JSONPath</div>
-        <div id="sizer"><div id="ancLayer"></div><div id="rows"></div></div>
+        <div id="sizer"><div id="rows"></div></div>
       </div>
     </section>
   </main>
@@ -532,7 +517,8 @@
   }, { passive: true });
   document.addEventListener("mouseout", e => {
     const el = e.target.closest ? e.target.closest("[data-tip],[data-tip-html]") : null;
-    if (el && el === tipTarget) hideTip();
+    // 在同一个带提示的元素内部跨越子元素时会先冒泡 mouseout，别误隐藏造成闪烁
+    if (el && el === tipTarget && !el.contains(e.relatedTarget)) hideTip();
   });
   window.addEventListener("scroll", hideTip, true);
   /* ROW_H 是「未实测行的估算高度」，必须与 CSS 的 --row 一致，否则虚拟滚动的
@@ -577,44 +563,22 @@
   let hoverNode = null, hoverAnc = null;
 
   /* ============================================================
-     祖先链高亮：合成层实现（2026-12-10）
-     旧实现给每个祖先行的 .k/.tw/.v 写行内 color，会触发样式重算 + 重绘，
-     鼠标快速划过时肉眼可见滞后。现在改成一组绝对定位的半透明条：
-       - 放在 #sizer（全高、不平移）里，Y 直接用 offs[idx]，滚动天然对齐；
-       - 只用 transform（translateY + scaleY）+ opacity 定位 / 显隐，全是合成器属性，
-         不触发 layout / paint，也不碰任何文字样式；
-       - 条池固定复用，hover 时只改几条 transform，开销与文档大小无关。
+     祖先链高亮（2026-12-22 改版）：给行元素直接挂 `.anc` 类染底色。
+     旧版用独立合成层（#ancLayer 内绝对定位薄片 + transform 定位）：
+       ① 行自身有不透明 --panel 背景，薄片要么被行整个盖住（软件光栅化
+          环境下功能静默失效），要么画到行上面（部分 GPU 合成），叠放顺序
+          跨引擎不一致；
+       ② 薄片坐标经 Math.round + scaleY(Math.round(h))，与流式布局行的
+          实际位置对不齐，出现错位的色带（有些行偏、有些行不偏）。
+     行底色是行自己的盒子，天然对齐、跨环境一致；开销是每次悬停变化 /
+     每帧对池化行（~60 条）做 classList.toggle，与 hover 底色同量级。
+     容器头行 / 尾行共享同一句柄，天然同步染色。
      ============================================================ */
-  const ancLayer = $("ancLayer");
-  const ANC_MAX = 64;                 // 足够覆盖任意深度的祖先链（含首尾括号行）
-  const ancBars = [];
-  for (let i = 0; i < ANC_MAX; i++) {
-    const b = document.createElement("div");
-    b.className = "anc-bar";
-    ancLayer.appendChild(b);
-    ancBars.push(b);
-  }
-  let ancUsed = 0;                    // 本次实际用到的条数，多余的复用时隐藏
-  /* 把祖先链画成高亮条。只遍历可见的池化行（~52 行），头行 / 尾行都自然覆盖，
-     开销与文档总行数无关。行的绝对 Y 用 offs[el._idx]，滚动时天然对齐。 */
-  function paintAncLayer() {
-    let k = 0;
-    if (hoverAnc && hoverAnc.size) {
-      for (let i = 0; i < pool.length; i++) {
-        const el = pool[i];
-        if (el._shown === false || el._idx === undefined) continue;
-        if (!hoverAnc.has(el._n)) continue;
-        if (k >= ANC_MAX) break;
-        const b = ancBars[k++];
-        const y = offs[el._idx] || 0;
-        const h = heights[el._idx] || ROW_H;
-        // scaleY 拉伸 1px 高的条到行高；translate3d 强制走合成层
-        b.style.transform = `translate3d(0,${Math.round(y)}px,0) scaleY(${Math.round(h)})`;
-        b.style.opacity = "1";
-      }
+  function applyAnc() {
+    for (let i = 0; i < pool.length; i++) {
+      const el = pool[i];
+      el.classList.toggle("anc", !!(hoverAnc && hoverAnc.has(el._n)));
     }
-    for (let i = k; i < ancUsed; i++) ancBars[i].style.opacity = "0";
-    ancUsed = k;
   }
   let heights = [];       // 与 flat 对齐：每行高度（已渲染过为实测值，否则为估算值）
   let offs = [0];         // 累积偏移，长度 = heights.length + 1；offs[i] = 第 i 行的顶部坐标
@@ -623,7 +587,7 @@
      fullMode 下这就是 130ms 卡顿的来源。行内容没变时高度也不会变，
      用 WeakMap 按句柄回填即可省掉整轮强制布局。
      键是句柄对象、值是 [role0高, role1高, role2高]；句柄回收时自动释放。 */
-  const rowHCache = new WeakMap();
+  let rowHCache = new WeakMap();
   function cacheH(n, r, h) {
     let a = rowHCache.get(n);
     if (!a) { a = [0, 0, 0]; rowHCache.set(n, a); }
@@ -726,8 +690,8 @@
   const originStrRaw = new WeakMap(); // 被提升的对象 -> 真正原始的字符串（含转义），复制还原用
   /* 来源标记（2026-12-10）：
      - kind "string"：原本是字符串，解析成了 JSON → 头行显示「字符串 JSON」徽章
-     - kind "extract"：从文本里提取出来的 JSON → 头/尾行显示图标，悬停看前后被丢掉的文本
-     pre / post 是 JSON 片段之外、被提取时丢掉的上下文；为空则不显示对应图标。
+     - kind "extract"：从文本里提取出来的 JSON → 头行显示「提取 JSON」徽章，悬停看前后被丢掉的文本
+     pre / post 是 JSON 片段之外、被提取时丢掉的上下文；为空则不显示对应片段。
      用 WeakMap 按对象身份查，不和值内容混淆。 */
   const srcInfo = new WeakMap();
 
@@ -1035,6 +999,12 @@
     else barTarget = 1;
     setBar(building ? 0 : 1);
 
+    /* 同步构建（无 pump，例如「全部折叠」后只剩根行）也要重算搜索匹配，
+       否则 searchMatches 仍指向旧 flat 下标，计数与跳转全部错位。 */
+    if (!building) {
+      if (searchQuery) computeMatches(pendingSearchHandle);
+      pendingSearchHandle = null;
+    }
     render();
     if (building) pump(gen);
     else restoreAnchor();
@@ -1186,6 +1156,7 @@
 
   // 行宽或换行模式变化后，所有实测高度失效，整体退回估算
   function invalidateHeights() {
+    rowHCache = new WeakMap();   // 旧缓存的高度在新换行模式下已失效，否则不可见行会回填旧值
     heights = [];
     offs = [0];
     totalH = 0;
@@ -1294,7 +1265,11 @@
     // 每次滚动循环 4000 次写 style 是纯浪费
     for (let i = need; i < pool.length; i++) {
       const el = pool[i];
-      if (el._shown !== false) { el.style.display = "none"; el._shown = false; }
+      if (el._shown !== false) {
+        el.style.display = "none"; el._shown = false;
+        // 隐藏行不再走 paint，清掉旧高亮类，避免搜索 / 折叠后残留脏状态
+        el.classList.remove("sel", "match", "cur-match", "anc");
+      }
     }
     for (let i = 0; i < need; i++) {
       const el = pool[i];
@@ -1355,9 +1330,8 @@
       sizer.style.width = Math.max(viewport.clientWidth, maxRowWidth + 24) + "px";
     }
 
-    /* 偏移 / 高度可能已变（折叠、展开、折行），高亮条用绝对坐标定位，
-       这里同步一次保证条与行对齐；无祖先链时只是把 0 条复用隐藏，开销恒定。 */
-    if (hoverAnc && hoverAnc.size) paintAncLayer();
+    /* 池化行随滚动 / 折叠 / 展开复用换内容，祖先高亮每帧按新句柄重新挂类 */
+    applyAnc();
 
     if (!total) $("outInfo").textContent = "—";
     else if (building) $("outInfo").textContent = `${total.toLocaleString()} 行 · 构建中…`;
@@ -1449,19 +1423,21 @@
   function paint(el, n, r, lineNo) {
     /* 内容签名：同一池化行被复用到「相同的句柄 + role」时视为内容未变，
        render() 就能跳过 offsetHeight 读取（fullMode 下 3091 行逐个读会触发整轮 layout）。
-       值引用一起带上：节点被删除重建但句柄复用时也能识别出来。 */
-    const sameContent = el._role === r && el._n === n && el._raw === n.raw;
+       值引用一起带上：节点被删除重建但句柄复用时也能识别出来。
+       ★ 必须包含 nlExpand：切「展开换行」时 startBuild(true) 复用同一批句柄与 raw，
+       签名不含它则所有行都命中 sameContent 早退 → 开关点了毫无效果。 */
+    const sameContent = el._role === r && el._n === n && el._raw === n.raw && el._nl === nlExpand;
     el._role = r;
     el._raw = n.raw;
     el._n = n;
-    el._idx = lineNo - 1;              // 对应的 flat 下标，供合成层高亮条定位
+    el._nl = nlExpand;
     el._sameContent = sameContent;
     el.classList.toggle("sel", n === selected);
     // 搜索匹配高亮：必须在 sameContent 早退之前更新，否则搜索开始/结束时
     // 内容未变的行高亮不会刷新（池化行复用的经典坑）
     el.classList.toggle("match", searchMatchSet.has(lineNo - 1));
     el.classList.toggle("cur-match", searchMatches[searchIdx] === lineNo - 1);
-    // 祖先链高亮走独立合成层（paintAncLayer），不再逐行写文字颜色
+    // 祖先链高亮（.anc）由 render() 里的 applyAnc() 统一挂，不在 paint() 逐行写
     el._ln.textContent = lineNo;
 
     /* ★ 内容没变就直接返回：跳过下面十几次 textContent / className 写入。
@@ -1567,8 +1543,7 @@
     el._acts.children[3].disabled = n === root;     // 根节点不可删除
   }
 
-  /* 悬停节点变化：只重算祖先集合，再让合成层画几条。
-     不再遍历 pool 改行样式 —— 高亮条用绝对坐标，滚动时天然对齐。 */
+  /* 悬停节点变化：只重算祖先集合，再给池化行挂 .anc 类染底色。 */
   function setHoverNode(node) {
     if (node === hoverNode) return;
     hoverNode = node;
@@ -1578,7 +1553,7 @@
       for (let p = node.parent; p && p !== root; p = p.parent) s.add(p);
       if (s.size) hoverAnc = s;
     }
-    paintAncLayer();
+    applyAnc();
   }
 
   // 记住鼠标位置：行是复用的，滚动 / 重排后必须按坐标重新定位，
@@ -2026,6 +2001,7 @@
      startBuild(true) 走锚点保滚动，长文档里切开关不跳顶 */
   $("xnl").onchange = e => {
     nlExpand = e.target.checked;
+    rowHCache = new WeakMap();   // 换行展开/收起会改变行高，旧实测高度全部作废
     if (input.value.trim()) startBuild(true);
   };
   $("fullRender").onchange = () => {
